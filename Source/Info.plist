@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleExecutable</key><string>GazeLab</string>
+<key>CFBundleName</key><string>GazeLab</string>
+<key>CFBundleIdentifier</key><string>local.gazelab.macdemo</string>
+<key>CFBundleShortVersionString</key><string>2.13</string>
+<key>CFBundleVersion</key><string>27</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSCameraUsageDescription</key><string>在本机估算您在屏幕上的注视位置和范围。不会保存或上传图像。</string>
+<key>NSMicrophoneUsageDescription</key><string>在本机识别「这里」的时间，或用普通话控制桌面光圈、窗口和内置图表，不保存录音。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>识别桌面和图表语音指令，仅使用本机离线识别。</string>
+</dict>
+</plist>
