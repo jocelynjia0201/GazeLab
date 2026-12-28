@@ -201,5 +201,109 @@ func exerciseLiquidRing() {
     }
     print("PASS ring centers at four edges and four corners on three displays, legacy inset preserved")
     print("PASS ring continuous closed contour, reversal, settle and four corners")
+    exerciseSteadyRing()
+}
+
+func exerciseSteadyRing() {
+    let center = CGPoint(x:0.25,y:0.5)
+    var ring = RingMotion(steady:true)
+    ring.observe(center,pendingJump:false,at:0,aspect:1)
+    for i in 1...9 {
+        let t = Double(i)/50
+        ring.observe(nil,pendingJump:false,at:t,aspect:1)
+        precondition(ring.visible && ring.ends(at:t)?.front == center)
+    }
+    for i in 0..<20 {
+        let t = 0.20 + Double(i)/20
+        let pending = i % 2 == 1
+        ring.observe(pending ? nil : center,pendingJump:pending,at:t,aspect:1)
+        precondition(ring.visible && ring.ends(at:t)?.front == center)
+    }
+    print("PASS steady ring 180 ms blink and repeated pending jumps, zero dropouts")
+
+    ring.reset()
+    ring.observe(center,pendingJump:false,at:0,aspect:1)
+    for t in [0.17,0.26,0.279] {
+        ring.observe(nil,pendingJump:true,at:t,aspect:1)
+        precondition(ring.visible && ring.ends(at:t) != nil && ring.lastValid == 0)
+    }
+    ring.observe(nil,pendingJump:false,at:0.28,aspect:1)
+    precondition(!ring.visible && ring.ends(at:0.28) == nil)
+    print("PASS steady ring expires at 280 ms from last valid frame")
+
+    // Compare the drawn centers at 60 Hz, holding each camera sample for 3 ticks.
+    struct Trace {
+        var last: CGPoint
+        var travel = 0.0, squared = 0.0
+        mutating func add(_ p: CGPoint, relativeTo origin: CGPoint) {
+            travel += hypot(p.x-last.x,p.y-last.y)
+            squared += pow(p.x-origin.x,2) + pow(p.y-origin.y,2)
+            last = p
+        }
+        var rms: Double { sqrt(squared/120) }
+    }
+    var legacy = RingMotion(steady:false)
+    var raw = Trace(last:center), old = raw, filtered = raw
+    func drawn(_ motion: RingMotion, _ t: Double) -> CGPoint {
+        let (a,b) = motion.ends(at:t)!
+        return CGPoint(x:(a.x+b.x)/2,y:(a.y+b.y)/2)
+    }
+    for i in 0..<40 {
+        let phase = Double(i) * .pi / 4
+        let p = CGPoint(x:center.x+0.022*sin(phase),y:center.y+0.022*sin(3*phase))
+        let t = Double(i)/20
+        legacy.observe(p,pendingJump:false,at:t,aspect:1)
+        ring.observe(p,pendingJump:false,at:t,aspect:1)
+        for j in 0..<3 {
+            let sample = t + Double(j)/60
+            raw.add(p,relativeTo:center)
+            old.add(drawn(legacy,sample),relativeTo:center)
+            filtered.add(drawn(ring,sample),relativeTo:center)
+        }
+    }
+    precondition(filtered.travel <= 0.35*raw.travel)
+    precondition(filtered.rms < old.rms && filtered.rms < raw.rms)
+    print("PASS steady ring travel reduction",1-filtered.travel/raw.travel,
+          "RMS raw/legacy/steady",raw.rms,old.rms,filtered.rms)
+
+    ring.reset()
+    precondition(!ring.visible && ring.ends(at:2) == nil && ring.steady)
+    print("PASS steady ring immediate reset")
+    ring.observe(center,pendingJump:false,at:0,aspect:1)
+    ring.observe(nil,pendingJump:true,at:0.05,aspect:1)
+    let goal = CGPoint(x:center.x+0.45,y:center.y)
+    var lastOutside = -1
+    for tick in 0...30 {
+        let t = 0.10 + Double(tick)/60
+        if tick % 3 == 0 { ring.observe(goal,pendingJump:false,at:t,aspect:1) }
+        let p = drawn(ring,t)
+        if hypot(p.x-goal.x,p.y-goal.y) > 0.04 { lastOutside = tick }
+    }
+    let latency = Double(lastOutside+1)/60
+    precondition(latency <= 0.18)
+    print("PASS steady ring confirmed saccade latency",latency)
+
+    // Four display ticks per camera frame, starting when inference finishes.
+    for step in [0.01, 0.02, 0.05] {
+        ring.reset()
+        var previous = center
+        var peak = 0.0
+        for i in 0...12 {
+            let cameraTime = Double(i)/15
+            let displayTime = cameraTime + 0.045
+            let point = CGPoint(x:center.x + Double(i)*step,y:center.y)
+            ring.observe(point,pendingJump:false,at:cameraTime,displayTime:displayTime,aspect:1)
+            precondition(ring.lastValid == cameraTime)
+            if i > 0 { precondition(ring.end > displayTime) }
+            for tick in 0..<4 {
+                let p = drawn(ring,displayTime + Double(tick)/60)
+                if i > 1 { precondition(p.x > previous.x) }
+                peak = max(peak,hypot(p.x-previous.x,p.y-previous.y))
+                previous = p
+            }
+        }
+        precondition(peak < 0.45*step)
+        print("PASS steady ring 45 ms delay, 60 Hz peak / camera step",peak/step)
+    }
 }
 #endif

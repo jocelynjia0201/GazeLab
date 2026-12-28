@@ -5,6 +5,7 @@ struct PoseAnchor {
     let y:Double
 }
 struct VerticalMap {
+    var dimension:Int { mean.count }
     private let mean:Vec
     private let y0:Double
     private let w:Vec
@@ -46,6 +47,20 @@ struct VerticalMap {
     }
 }
 
+extension VerticalMap: Codable {
+    init(from decoder:Decoder) throws {
+        do {
+            let c = try decoder.container(keyedBy:CodingKeys.self)
+            mean = try c.decode(Vec.self,forKey:.mean)
+            y0 = try c.decode(Double.self,forKey:.y0)
+            w = try c.decode(Vec.self,forKey:.w)
+            guard (1...528).contains(mean.count), w.count == mean.count,
+                  (0...1).contains(y0), mean.allSatisfy({abs($0) <= 1e4}),
+                  w.allSatisfy({abs($0) <= 1e6}) else {throw invalidCalibration(decoder)}
+        } catch {throw invalidCalibration(decoder)}
+    }
+}
+
 // Two variants of ONE model (with/without estimated head pose), plus
 // a different projection of the original eye features. These are correlated.
 struct PoseVotes {
@@ -63,7 +78,7 @@ struct PoseVotes {
 }
 
 struct PoseAdvisor {
-    private struct Mapping {
+    private struct Mapping: Codable {
         let x,y:VerticalMap
         init?(_ input:[Vec],targets:[CGPoint]) {
             guard input.count==targets.count,
@@ -107,6 +122,20 @@ struct PoseAdvisor {
         guard let row=frame.row,let signal=frame.readout,let e=eye.at(Self.scaled(row)),
               let f=fixed.at(signal.fixed),let m=model.at(signal.model) else {return nil}
         return PoseVotes(eye:e,fixed:f,model:m)
+    }
+}
+
+extension PoseAdvisor: Codable {
+    init(from decoder:Decoder) throws {
+        do {
+            let c = try decoder.container(keyedBy:CodingKeys.self)
+            eye = try c.decode(Mapping.self,forKey:.eye)
+            fixed = try c.decode(Mapping.self,forKey:.fixed)
+            model = try c.decode(Mapping.self,forKey:.model)
+            guard eye.x.dimension == 84, eye.y.dimension == 84,
+                  fixed.x.dimension == 2, fixed.y.dimension == 2,
+                  model.x.dimension == 2, model.y.dimension == 2 else {throw invalidCalibration(decoder)}
+        } catch {throw invalidCalibration(decoder)}
     }
 }
 

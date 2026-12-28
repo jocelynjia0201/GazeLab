@@ -1,5 +1,11 @@
 import Foundation
 
+// Convert missing, mistyped and out-of-range calibration fields to a single
+// decoding failure. Never pad a truncated model or silently drop a bad fit.
+func invalidCalibration(_ decoder:Decoder) -> DecodingError {
+    .dataCorrupted(.init(codingPath:decoder.codingPath,debugDescription:"Invalid calibration parameters"))
+}
+
 // Normalized coordinates, top left origin. Targets are training anchors only.
 // Fit continuous X/Y with regularized least squares over the displayed anchors.
 struct ScreenMap {
@@ -127,6 +133,28 @@ struct ScreenMap {
         }
         guard norm <= extent, (-0.22...1.22).contains(x),(-0.22...1.22).contains(y) else {return nil}
         return CGPoint(x:x,y:y)
+    }
+}
+
+extension ScreenMap: Codable {
+    init(from decoder:Decoder) throws {
+        do {
+            let c = try decoder.container(keyedBy:CodingKeys.self)
+            targetMean = try c.decode(CGPoint.self,forKey:.targetMean)
+            center = try c.decode(Vec.self,forKey:.center)
+            weights = try c.decode(Vec.self,forKey:.weights)
+            horizontal = try c.decode(Vec.self,forKey:.horizontal)
+            vertical = try c.decode(Vec.self,forKey:.vertical)
+            extent = try c.decode(Double.self,forKey:.extent)
+            guard (0...1).contains(targetMean.x), (0...1).contains(targetMean.y),
+                  [center,weights,horizontal,vertical].allSatisfy({$0.count == 84}),
+                  center.allSatisfy({abs($0) <= 1e4}),
+                  weights.enumerated().allSatisfy({(0...($0.offset < 4 ? 116667.0 : 84.0)).contains($0.element)}),
+                  weights.contains(where:{$0 > 0}), (0.05...1e12).contains(extent),
+                  [horizontal,vertical].allSatisfy({axis in
+                      axis.contains(where:{$0 != 0}) && axis.allSatisfy({abs($0) <= 1e8})
+                  }) else {throw invalidCalibration(decoder)}
+        } catch {throw invalidCalibration(decoder)}
     }
 }
 

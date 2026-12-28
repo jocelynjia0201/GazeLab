@@ -1,11 +1,19 @@
 import Foundation
 
-// Two bounded, session-only checks. Neither uses live predicted targets as
+// Two bounded checks. Neither uses live predicted targets as
 // labels. No extra calibration step, access to other apps or saved images.
-struct HeightEvidence {
+struct HeightEvidence: Codable {
     typealias Group = [PoseAdjustment.Sample]
     private let pitch:PitchResponse?
     private let eyes:EyeAgreement?
+
+    init(from decoder:Decoder) throws {
+        do {
+            let c = try decoder.container(keyedBy:CodingKeys.self)
+            pitch = try c.decodeIfPresent(PitchResponse.self,forKey:.pitch)
+            eyes = try c.decodeIfPresent(EyeAgreement.self,forKey:.eyes)
+        } catch {throw invalidCalibration(decoder)}
+    }
 
     init(groups:[Group],map:ScreenMap) {
         pitch = PitchResponse(groups,map)
@@ -26,7 +34,7 @@ struct HeightEvidence {
 
     // Small, repeated pitch changes at KNOWN targets can identify an
     // individual slope (including zero). Never fit across different targets.
-    private struct PitchResponse {
+    private struct PitchResponse: Codable {
         let slope,limit:Double
         init?(_ groups:[Group],_ map:ScreenMap) {
             var rates = [Double](),excursions = [Double]()
@@ -65,13 +73,21 @@ struct HeightEvidence {
             slope = abs(gain)<0.045 ? 0:gain
             limit = min(0.15,5*median(excursions),0.012/max(0.01,disagreement))
         }
+        init(from decoder:Decoder) throws {
+            do {
+                let c = try decoder.container(keyedBy:CodingKeys.self)
+                slope = try c.decode(Double.self,forKey:.slope)
+                limit = try c.decode(Double.self,forKey:.limit)
+                guard abs(slope) < 0.95, limit > 0, limit <= 0.15 else {throw invalidCalibration(decoder)}
+            } catch {throw invalidCalibration(decoder)}
+        }
     }
 
     // Use the existing two 10x4 contrast patches as consistency checks for
     // an isolated pupil error. Two agreeing pupils are NOT enough to infer
     // an unknown common bias. Keep both intact when evidence is ambiguous.
-    private struct EyeAgreement {
-        struct Line {
+    private struct EyeAgreement: Codable {
+        struct Line: Codable {
             let scale,offset:Double
             func height(_ value:Double)->Double {offset+scale*value}
             func feature(_ y:Double)->Double {(y-offset)/scale}
@@ -127,6 +143,15 @@ struct HeightEvidence {
             var result = row
             result[good == 0 ? 3:1] = lines[1-good].feature(heights[good])
             return result
+        }
+        init(from decoder:Decoder) throws {
+            do {
+                let c = try decoder.container(keyedBy:CodingKeys.self)
+                lines = try c.decode([Line].self,forKey:.lines)
+                guard lines.count == 4, lines.allSatisfy({
+                    (1e-6...1e6).contains(abs($0.scale)) && abs($0.offset) <= 1e6
+                }) else {throw invalidCalibration(decoder)}
+            } catch {throw invalidCalibration(decoder)}
         }
     }
 }

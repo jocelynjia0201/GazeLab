@@ -1,6 +1,8 @@
 #if SELFTEST
 import Foundation
 import Vision
+import AppKit
+import AVFoundation
 
 // Exercise the same callbacks and timers as SpeechInput without opening a device.
 private final class ScriptedVoice: VoiceInput {
@@ -238,7 +240,272 @@ private func exerciseLocks(_ sample:(Int,Int)->Vec) {
 }
 
 @MainActor
+private func exerciseCalibrationStorage() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("GazeLab-cal-" + UUID().uuidString)
+    let dir = root.appendingPathComponent("private")
+    let file = dir.appendingPathComponent("calibration.json")
+    defer {try? fm.removeItem(at: root)}
+    let frame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let changed = frame.offsetBy(dx: 1, dy: 0)
+    let base = HeadPose(center: CGPoint(x:640,y:360), span:120, roll:0, yaw:0, pitch:0)
+    var moved = base
+    moved.center.x += 30
+    func sample(_ point: CGPoint, _ pose: HeadPose) -> EyeSample {
+        let pair = [Double(point.x-0.5)*0.16, Double(point.y-0.5)*0.12]
+        return EyeSample(row: pair + pair + Vec(repeating:0,count:80), milliseconds:0,
+                         pose:pose, readout:PoseReadout(model:pair, fixed:pair))
+    }
+    func roundTrip<T: Codable>(_ value: T) throws -> T {
+        try JSONDecoder().decode(T.self, from: JSONEncoder().encode(value))
+    }
+    var calibration = FollowCalibration()
+    for point in ScreenMap.full {
+        for i in 0..<15 {
+            var pose = base
+            let dx = Double(i-7) * 0.008
+            pose.center.x += pose.span * dx
+            let shifted = CGPoint(x:point.x + 0.3 * dx,y:point.y)
+            calibration.add(sample(shifted,pose), at:1+Double(i)/25, since:0)
+        }
+        precondition(calibration.confirm(at:1.6))
+    }
+    let fit = calibration.finish(aspect:1.6)!
+    let advisor = PoseAdvisor(groups:calibration.groups)!
+    let input = sample(ScreenMap.fine[0],base)
+    let map = try roundTrip(fit.map), drift = try roundTrip(fit.drift)
+    var seats = fit.seats
+    seats.save(moved,offset:CGPoint(x:0.04,y:0.01))
+    let nearest = try roundTrip(seats).nearest(moved)
+    let votes = try roundTrip(advisor).predict(input)!
+    let original = advisor.predict(input)!
+    let point = fit.map.point(input.row!)!
+    precondition(map.point(input.row!) == point)
+    precondition(drift.learned && drift.correct(point,pose:moved) != point)
+    precondition(drift.correct(point,pose:moved) == fit.drift.correct(point,pose:moved))
+    precondition(nearest.pose == moved && nearest.offset == seats.nearest(moved).offset)
+    precondition(votes.eye == original.eye && votes.fixed == original.fixed && votes.model == original.model)
+    print("PASS fitted calibration math round trip")
+
+    func session() -> DesktopSession {DesktopSession(calibrationPath:file.path)}
+    func complete(_ session: DesktopSession, _ pose: HeadPose) {
+        for point in ScreenMap.full {
+            precondition(session.calibrationCue == point)
+            session.confirmTestCue(sample(point,pose))
+        }
+        precondition(session.trackingReady && session.calibrationCue == nil)
+    }
+    let first = session()
+    precondition(!first.hasSavedCalibration)
+    first.startTestTracking(.enable,frame:frame,bounds:frame)
+    complete(first,base)
+    first.end()
+    let saved = try Data(contentsOf:file)
+    let permissions = try fm.attributesOfItem(atPath:file.path)
+    let directory = try fm.attributesOfItem(atPath:dir.path)
+    precondition(permissions[.posixPermissions] as? Int == 0o600 && directory[.posixPermissions] as? Int == 0o700)
+    let next = session()
+    next.startTestTracking(.enable,frame:frame,bounds:frame)
+    precondition(next.trackingReady && next.calibrationCue == nil && next.calibratedPose == base)
+    next.end()
+    for intent in [DesktopSession.FollowIntent.calibrateOnly, .recalibrate] {
+        next.startTestTracking(intent,frame:frame,bounds:frame)
+        precondition(!next.trackingReady && next.calibrationCue == ScreenMap.full.first)
+        next.confirmTestCue(sample(ScreenMap.full[0],moved))
+        next.end()
+        precondition((try? Data(contentsOf:file)) == saved)
+        next.startTestTracking(.enable,frame:frame,bounds:frame)
+        precondition(next.trackingReady && next.calibratedPose == base)
+        next.end()
+    }
+    next.startTestTracking(.recalibrate,frame:frame,bounds:frame)
+    complete(next,moved)
+    next.end()
+    let replaced = session()
+    replaced.startTestTracking(.enable,frame:frame,bounds:frame)
+    precondition(replaced.trackingReady && replaced.calibratedPose == moved)
+    replaced.recenter()
+    replaced.confirmTestCue(sample(CGPoint(x:0.54,y:0.5),base))
+    replaced.end()
+    let corrected = try JSONSerialization.jsonObject(with:Data(contentsOf:file)) as! [String:Any]
+    let seatData = corrected["seats"] as! [String:Any]
+    precondition((seatData["seats"] as! [Any]).count == 2 && session().hasSavedCalibration)
+    print("PASS restart, manual calibration, cancellation, replacement and seat correction")
+
+    for (f,b,p,id) in [(changed,frame,TrackingPlan.classic,3),(frame,changed,.classic,3),
+                       (frame,frame,.modern,3),(frame,frame,.classic,4)] {
+        replaced.startTestTracking(.enable,frame:f,bounds:b,plan:p,serial:UInt32(id))
+        precondition(!replaced.trackingReady && replaced.calibrationCue == ScreenMap.full.first)
+        replaced.end()
+    }
+    replaced.clearSavedCalibration()
+    precondition(!fm.fileExists(atPath:file.path) && !replaced.hasSavedCalibration)
+    replaced.startTestTracking(.enable,frame:frame,bounds:frame)
+    precondition(replaced.calibrationCue == ScreenMap.full.first)
+    replaced.end()
+
+    func reject(_ data: Data) throws {
+        try data.write(to:file)
+        let invalid = session()
+        precondition(!invalid.hasSavedCalibration)
+        invalid.startTestTracking(.enable,frame:frame,bounds:frame)
+        precondition(!invalid.trackingReady && invalid.calibrationCue == ScreenMap.full.first)
+        invalid.end()
+    }
+    let json = try JSONSerialization.jsonObject(with:saved) as! [String:Any]
+    for (key,value) in [("edgeTracking",!ScreenMap.edgeTracking as Any),("schemaVersion",2),
+                        ("seats",["seats":[]] as [String:Any])] {
+        var bad = json
+        bad[key] = value
+        try reject(JSONSerialization.data(withJSONObject:bad))
+    }
+    for (section,key,value) in [("origin","span",0 as Any),("map","center",[] as [Double]),
+                                ("map","extent",1e300),("drift","x",["weights":[1],"bounds":[1]])] {
+        var bad = json, fields = json[section] as! [String:Any]
+        fields[key] = value
+        bad[section] = fields
+        try reject(JSONSerialization.data(withJSONObject:bad))
+    }
+    try reject(Data("{".utf8))
+    for value in ["NaN","1e999","\"NaN\""] {
+        let bad = String(decoding:saved,as:UTF8.self).replacingOccurrences(of:"\"span\":120",with:"\"span\":" + value)
+        try reject(Data(bad.utf8))
+    }
+    try reject(saved + Data(repeating:32,count:262145-saved.count))
+    try fm.removeItem(at:file)
+    let target = root.appendingPathComponent("target")
+    try saved.write(to:target)
+    try fm.createSymbolicLink(at:file,withDestinationURL:target)
+    let linked = session()
+    precondition(!linked.hasSavedCalibration)
+    linked.startTestTracking(.enable,frame:frame,bounds:frame)
+    complete(linked,moved)
+    linked.end()
+    linked.clearSavedCalibration()
+    precondition((try? fm.destinationOfSymbolicLink(atPath:file.path)) != nil)
+    precondition((try? Data(contentsOf:target)) == saved)
+    try fm.removeItem(at:file)
+    try saved.write(to:file)
+    let alias = root.appendingPathComponent("alias")
+    try fm.createSymbolicLink(at:alias,withDestinationURL:dir)
+    let indirect = DesktopSession(calibrationPath:alias.appendingPathComponent("calibration.json").path)
+    precondition(!indirect.hasSavedCalibration)
+    indirect.clearSavedCalibration()
+    precondition((try? Data(contentsOf:file)) == saved)
+    print("PASS display and plan changes, clearing, malformed, oversized and linked calibration files")
+}
+
+private func exerciseOnboarding() {
+    let suite = "GazeLab.onboarding." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = OnboardingStore(defaults: defaults, key: "first")
+    var model = OnboardingModel(store: store)
+    precondition(model.mode == .onboarding(.welcome) && !model.pollsPermissions)
+    model.previous()
+    precondition(model.primaryTitle(saved: false) == "开始设置")
+    precondition(!model.next(saved: false) && model.mode == .onboarding(.permissions))
+    precondition(model.pollsPermissions && model.primaryTitle(saved: false) == "下一步")
+    model.previous()
+    precondition(model.mode == .onboarding(.welcome))
+    model.jumpToPermissions()
+    precondition(!model.next(saved: false) && model.mode == .onboarding(.usage))
+    precondition(!model.pollsPermissions && !store.completed)
+    precondition(model.primaryTitle(saved: false) == "开始校准" && model.primaryTitle(saved: true) == "进入主界面")
+    precondition(model.next(saved: false) && model.mode == .main && model.pollsPermissions)
+    model = OnboardingModel(store: store)
+    precondition(model.mode == .main)
+    model.reopen()
+    precondition(model.mode == .onboarding(.welcome) && store.completed)
+    model.show(.usage)
+    precondition(!model.next(saved: true) && model.mode == .main)
+    let other = OnboardingStore(defaults: defaults, key: "skip")
+    var skipped = OnboardingModel(store: other)
+    precondition(!other.completed)
+    skipped.skip()
+    precondition(skipped.mode == .main && OnboardingModel(store: other).mode == .main)
+    print("PASS onboarding navigation, skip, isolated relaunch and calibration intent")
+
+    let prefix = "x-apple.systempreferences:com.apple.preference.security?"
+    let ax = SetupPermission.controls
+    precondition(ax.title(scoped: true) == "系统与 App 保护覆盖" && ax.title(scoped: false) == "辅助功能")
+    precondition(ax.settingsURL(scoped: true).absoluteString == prefix+"Privacy")
+    precondition(ax.settingsURL(scoped: false).absoluteString == prefix+"Privacy_Accessibility")
+    precondition(SetupPermission.camera.settingsURL(scoped: true).absoluteString == prefix+"Privacy_Camera")
+    precondition(SetupPermission.screen.settingsURL(scoped: false).absoluteString == prefix+"Privacy_ScreenCapture")
+    var prompts = 0, targets = [String]()
+    func read(_ scoped: Bool, trusted: Bool = false) -> OnboardingPermissions {
+        .snapshot(camera: { .notDetermined }, screen: { false }, trusted: { trusted }, scoped: scoped) { id, prompt in
+            if prompt { prompts += 1 }
+            targets.append(id)
+            return id == "com.apple.Terminal"
+        }
+    }
+    precondition(!read(false).controls && read(true, trusted: true).controls && targets.isEmpty)
+    precondition(read(true).controls && targets == ["com.apple.finder", "com.apple.Terminal"] && prompts == 0)
+    for state: AVAuthorizationStatus in [.denied, .restricted] {
+        precondition(OnboardingPermissions(camera: state).buttonTitle(.camera) == "去设置")
+    }
+    precondition(OnboardingPermissions().buttonTitle(.camera) == "允许")
+    precondition(OnboardingPermissions(camera: .authorized).buttonTitle(.camera) == nil)
+    model.jumpToPermissions()
+    precondition(model.guide == nil)
+    model.expand(.screen)
+    model.update(read(false))
+    precondition(model.guide == .screen)
+    model.expand(.controls)
+    precondition(model.guide == .controls)
+    model.update(read(true))
+    precondition(model.guide == nil && prompts == 0)
+    model.expand(.screen)
+    model.update(OnboardingPermissions(screen: true))
+    precondition(model.guide == nil)
+    model.expand(.screen)
+    precondition(model.guide == nil)
+    model.expand(.controls)
+    model.previous()
+    precondition(model.guide == nil)
+    print("PASS passive permission reads, both system settings routes and inline guide collapse")
+
+    let first = MainControlState(ready: false, saved: false)
+    let saved = MainControlState(ready: false, saved: true)
+    precondition(first.trackingSubtitle == "尚未校准 · 开启时将先进行一次校准")
+    precondition(saved.trackingSubtitle == "已记住校准 ✓ · 开启即显示蓝圈")
+    precondition(SetupPermission.screen.detail == "供 MCP 客户端截取注视处局部图")
+    precondition(SetupPermission.controls.detail == "供 MCP 客户端只读注视的按钮名")
+    precondition(first.bannerTitle == "等待首次校准" && saved.bannerTitle == "就绪 · 已记住上次校准")
+    precondition(first.bannerSubtitle == "拨开下方「眼动追踪」即可启动屏幕蓝圈。")
+    precondition(saved.bannerSubtitle == first.bannerSubtitle)
+    for hasCalibration in [false, true] {
+        let active = MainControlState(ready: true, saved: hasCalibration)
+        precondition(active.trackingSubtitle == "液态蓝圈运行中 · 按 Esc 随时停止")
+        precondition(active.bannerTitle == "视线追踪已激活")
+        precondition(active.bannerSubtitle == "蓝圈正实时跟随你的视线，配合看屏助手直接说话即可。")
+    }
+    precondition(first.calibrationTitle == "开始首次校准" && first.primaryCalibration)
+    precondition(saved.calibrationTitle == "重新校准" && !saved.primaryCalibration)
+    for (screen, controls, text) in [
+        (false, false, "屏幕录制 未开 · 控件读取 未开 — 点此补充授权"),
+        (true, false, "屏幕录制 ✓ · 控件读取 未开 — 点此补充授权"),
+        (false, true, "屏幕录制 未开 · 控件读取 ✓ — 点此补充授权"),
+        (true, true, "屏幕录制 ✓ · 控件读取 ✓")
+    ] {
+        let permissions = OnboardingPermissions(screen: screen, controls: controls)
+        precondition(permissions.summary == text && permissions.needsPermissions == !(screen && controls))
+    }
+    print("PASS tracking subtitles, calibration styles and all four MCP summaries")
+
+    let file = AppDragItem.file
+    let value = file.pasteboardPropertyList(forType: .fileURL) as? String
+    precondition(file.isFileURL && value == Bundle.main.bundleURL.absoluteString)
+    print("PASS app drag file URL without a window or shared pasteboard")
+}
+
+@MainActor
 func exercise(){
+    exerciseOnboarding()
+    try! exerciseCalibrationStorage()
+    exerciseGazeBridge()
     exerciseCameraStartup()
     let mic = ScriptedVoice()
     let lab = Lab(mic:mic)

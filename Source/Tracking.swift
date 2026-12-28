@@ -2,10 +2,16 @@ import Foundation
 import CoreVideo
 import Vision
 
-enum TrackingPlan: String, CaseIterable {
+enum TrackingPlan: String, CaseIterable, Codable {
     case modern = "98 点"
     case classic = "76 点"
     case paired = "对照 76 / 98"
+
+    init(from decoder: Decoder) throws {
+        guard let value = try? decoder.singleValueContainer().decode(String.self),
+              let plan = Self(rawValue: value) else {throw invalidCalibration(decoder)}
+        self = plan
+    }
 
     static var available: [Self] { FaceTracker.modernRevision == nil ? [.classic] : allCases }
     static var recommended: Self { available.contains(.modern) ? .modern : .classic }

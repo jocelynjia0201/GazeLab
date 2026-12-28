@@ -13,7 +13,7 @@ private final class DisplayState:ObservableObject {
     @Published var spokenMark:GazeReference?
     @Published var speechMode = false
     @Published var livePoint:CGPoint?
-#if LIQUID_RING
+#if LIQUID_RING || STEADY_RING
     @Published var ringMotion = RingMotion()
 #endif
     @Published var approximate = false
@@ -30,14 +30,21 @@ private final class DisplayState:ObservableObject {
 
 private struct Halo:View {
     @ObservedObject var state:DisplayState
+    private var showRing: Bool {
+#if STEADY_RING
+        state.ringMotion.visible
+#else
+        state.livePoint != nil
+#endif
+    }
     var body:some View {
         let shown = state.spokenMark ?? state.reference
         HaloContent(box:state.controlBox,confirmed:state.confirmed,cue:state.cue,progress:state.holdProgress,marker:state.marker,aim:shown == nil ? state.aim:nil,frozen:state.frozen,message:state.message)
             .overlay {
-                if state.livePoint != nil {
-#if LIQUID_RING && SOLID_RING
+                if showRing {
+#if (LIQUID_RING || STEADY_RING) && SOLID_RING
                     LiquidRing(motion:state.ringMotion,approximate:false)
-#elseif LIQUID_RING
+#elseif LIQUID_RING || STEADY_RING
                     LiquidRing(motion:state.ringMotion,approximate:state.approximate)
 #else
                     if let point = state.livePoint {FollowRing(point:point,approximate:state.approximate)}
@@ -115,6 +122,55 @@ private struct HaloContent:View {
 
 @MainActor
 final class DesktopSession:NSObject {
+#if WINDOWTEST || SELFTEST
+    private let bridge = GazeBridge(socketPath: NSTemporaryDirectory() + "GazeLab-" + UUID().uuidString + "/mcp.sock")
+#else
+    private let bridge = GazeBridge(cropProvider: GazeScreenCapture.capture, elementProvider: MacControl.gazeElement)
+#endif
+    private(set) var mcpEnabled = false
+    var mcpChanged: ((Bool) -> Void)?
+    private let mcpItems = NSHashTable<NSMenuItem>.weakObjects()
+
+    @discardableResult
+    func setMCPEnabled(_ enabled: Bool) -> Bool {
+        if enabled {
+            guard bridge.start() else { return false }
+        } else {
+            bridge.stop()
+        }
+        mcpEnabled = enabled
+        syncBridgeScreen()
+        for item in mcpItems.allObjects { item.state = enabled ? .on : .off }
+        mcpChanged?(enabled)
+        return true
+    }
+
+    private func syncBridgeScreen() {
+        guard mcpEnabled else { return }
+        let id = active ? screenID : CGMainDisplayID()
+        let pixels = CGDisplayCopyDisplayMode(id).map { CGSize(width: $0.pixelWidth, height: $0.pixelHeight) }
+        bridge.store.configure(trackingActive: trackingReady, screenBounds: CGDisplayBounds(id), pixels: pixels, displayID: id)
+    }
+
+    func addMCPItem(to menu: NSMenu) {
+        let item = menu.addItem(withTitle:"允许本机 MCP 只读查询",action:#selector(toggleMCP),keyEquivalent:"")
+        item.target = self
+        item.state = mcpEnabled ? .on : .off
+        mcpItems.add(item)
+    }
+
+    @objc private func toggleMCP() {
+        if !setMCPEnabled(!mcpEnabled) { showMCPError() }
+    }
+    func showMCPError() {
+#if !WINDOWTEST
+        let alert = NSAlert()
+        alert.messageText = "无法开启本机 MCP"
+        alert.informativeText = "请检查是否已有另一份 GazeLab 正在提供查询，或本机连接目录权限不足。"
+        alert.runModal()
+#endif
+    }
+
     private let display = DisplayState()
     private let shortcuts = MarkerShortcuts()
     private var mode = DesktopMode.standard
@@ -122,20 +178,173 @@ final class DesktopSession:NSObject {
 #if WINDOWTEST
     private let mic = WindowTestSpeech()
 #else
-    private let mic = SpeechInput()
+    private lazy var mic = SpeechInput()
 #endif
     private weak var host:NSWindow?
     private var panel:CuePanel?
     enum FollowIntent {case enable, calibrateOnly, recalibrate}
     private var intent:FollowIntent?
     var trackingReady:Bool {following && ready && !fixingSeat}
-    // Retain only a successful fit, in memory, for the same screen and plan.
-    private struct Profile {
-        let id:CGDirectDisplayID, frame:CGRect, bounds:CGRect, plan:TrackingPlan
-        let map:ScreenMap, origin:HeadPose, seats:FollowSeats, drift:FollowDrift
-        let advisor:PoseAdvisor?, wideOnly:Bool, quality:String?
+    private struct DisplayIdentity: Codable, Equatable {
+        let vendor, model, serial: UInt32
+        let builtin: Bool
+
+        static func current(_ id: CGDirectDisplayID) -> Self {
+            Self(vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id),
+                 serial: CGDisplaySerialNumber(id), builtin: CGDisplayIsBuiltin(id) != 0)
+        }
     }
-    private var profile:Profile?
+
+    private struct Profile: Codable {
+        let schemaVersion: Int
+        let edgeTracking: Bool
+        let display: DisplayIdentity
+        let frame, bounds: CGRect
+        let plan: TrackingPlan
+        let map: ScreenMap, origin: HeadPose, seats: FollowSeats, drift: FollowDrift
+        let advisor: PoseAdvisor?, wideOnly: Bool
+
+        var valid: Bool {
+            schemaVersion == 1 && edgeTracking == ScreenMap.edgeTracking && origin == drift.origin &&
+            [frame, bounds].allSatisfy {
+                abs($0.origin.x) <= 1_000_000 && abs($0.origin.y) <= 1_000_000 &&
+                (1...65536).contains($0.size.width) && (1...65536).contains($0.size.height)
+            }
+        }
+    }
+
+    private struct CalibrationStore {
+        static var defaultPath: String {
+#if WINDOWTEST || SELFTEST
+            return NSTemporaryDirectory() + "GazeLab-cal-" + UUID().uuidString + "/calibration.json"
+#else
+            if let path = ProcessInfo.processInfo.environment["GAZELAB_CALIBRATION_PATH"], !path.isEmpty {
+                return path
+            }
+            return NSHomeDirectory() + "/Library/Application Support/GazeLab/calibration.json"
+#endif
+        }
+
+        let path: String
+        private let limit = 262144
+        private var name: String { (path as NSString).lastPathComponent }
+
+        // Pin the checked directory for all subsequent operations, including rename.
+        private func directory(create: Bool = false) -> Int32? {
+            guard !path.utf8.contains(0), !name.isEmpty, name != ".", name != "..", name != "/" else {return nil}
+            let parent = (path as NSString).deletingLastPathComponent
+            let dir = parent.isEmpty ? "." : parent
+            var info = stat()
+            if lstat(dir, &info) != 0 {
+                guard create, errno == ENOENT else {return nil}
+                do {
+                    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                           attributes: [.posixPermissions: 0o700])
+                } catch {return nil}
+                guard lstat(dir, &info) == 0 else {return nil}
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else {return nil}
+            let fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else {return nil}
+            var opened = stat()
+            guard fstat(fd, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino else {
+                close(fd)
+                return nil
+            }
+            return fd
+        }
+
+        private func regular(_ dir: Int32, allowMissing: Bool) -> Bool {
+            var info = stat()
+            if lstat(path, &info) != 0 {
+                return allowMissing && errno == ENOENT &&
+                    fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
+            }
+            var pinned = stat()
+            return info.st_mode & S_IFMT == S_IFREG &&
+                (allowMissing || (1...limit).contains(Int(info.st_size))) &&
+                fstatat(dir, name, &pinned, AT_SYMLINK_NOFOLLOW) == 0 &&
+                pinned.st_dev == info.st_dev && pinned.st_ino == info.st_ino
+        }
+
+        func load() -> Profile? {
+            guard let dir = directory() else {return nil}
+            defer {close(dir)}
+            guard regular(dir, allowMissing: false) else {return nil}
+            let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else {return nil}
+            defer {close(fd)}
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  (1...limit).contains(Int(info.st_size)) else {return nil}
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            guard let data = try? file.read(upToCount: limit + 1), data.count == info.st_size,
+                  let result = try? JSONDecoder().decode(Profile.self, from: data), result.valid else {return nil}
+            return result
+        }
+
+        func save(_ profile: Profile) {
+            guard let data = try? JSONEncoder().encode(profile), data.count <= limit,
+                  let checked = try? JSONDecoder().decode(Profile.self, from: data), checked.valid,
+                  let dir = directory(create: true) else {return}
+            defer {close(dir)}
+            guard regular(dir, allowMissing: true) else {return}
+            let temp = ".calibration-" + UUID().uuidString
+            let fd = openat(dir, temp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {return}
+            defer {close(fd)}
+            do {
+                try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: data)
+                if regular(dir, allowMissing: true), renameat(dir, temp, dir, name) == 0 {return}
+            } catch { /* Leave the previous calibration intact. */ }
+            unlinkat(dir, temp, 0)
+        }
+
+        func clear() {
+            guard let dir = directory() else {return}
+            defer {close(dir)}
+            if regular(dir, allowMissing: true) {unlinkat(dir, name, 0)}
+        }
+    }
+
+    private let calibrationStore: CalibrationStore
+    private var profile: Profile?
+    private var displayIdentity: DisplayIdentity?
+
+    init(calibrationPath: String? = nil) {
+        calibrationStore = CalibrationStore(path: calibrationPath ?? CalibrationStore.defaultPath)
+        profile = calibrationStore.load()
+        super.init()
+    }
+
+    var hasSavedCalibration: Bool {profile != nil}
+
+    func clearSavedCalibration() {
+        profile = nil
+        calibrationStore.clear()
+    }
+
+    private func restoreCalibration() -> Bool {
+        guard following, intent == .enable, let p = profile, p.display == displayIdentity,
+              p.frame == screenFrame, p.bounds == screenBounds, p.plan == capturePlan,
+              p.edgeTracking == ScreenMap.edgeTracking else {return false}
+        map = p.map; referencePose = p.origin; seats = p.seats; drift = p.drift
+        poseAdvisor = p.advisor
+        wideOnly = p.wideOnly
+        qualityItem?.title = "已使用保存的校准"
+        releaseCue(reusingProfile:true)
+        return true
+    }
+
+#if WINDOWTEST
+    var testCalibrationPath: String {calibrationStore.path}
+    func cleanTestCalibration() {
+        clearSavedCalibration()
+        let parent = (calibrationStore.path as NSString).deletingLastPathComponent
+        rmdir(parent)
+    }
+#endif
+
     private var holdTask:Task<Void,Never>?
     private var manual = FollowCalibration()
     private var poseAdvisor:PoseAdvisor?
@@ -197,7 +406,33 @@ final class DesktopSession:NSObject {
     private var pinnedAt = 0.0
     private var markerMenu:NSMenu?
     private var notify:((String)->Void)?
+#if SELFTEST
+    // Substitute a display and eye samples only. No AppKit windows or device access.
+    var active: Bool {host != nil || following}
+    var calibrationCue: CGPoint? {display.cue}
+    var calibratedPose: HeadPose? {referencePose}
+    func startTestTracking(_ request: FollowIntent, frame: CGRect, bounds: CGRect,
+                           plan: TrackingPlan = .classic, serial: UInt32 = 3) {
+        precondition(!active)
+        following = true
+        mode = .reference
+        intent = request
+        screenFrame = frame
+        screenBounds = bounds
+        capturePlan = plan
+        displayIdentity = DisplayIdentity(vendor: 1, model: 2, serial: serial, builtin: true)
+        if !restoreCalibration() {nextAnchor()}
+    }
+
+    func confirmTestCue(_ sample: EyeSample) {
+        precondition(display.cue != nil && manual.beginHold(at: 1))
+        for i in 0..<50 {manual.add(sample, at: 1 + Double(i)/25, since: 0)}
+        precondition(manual.finishHold(at: 3))
+        commitPoint()
+    }
+#else
     var active:Bool {host != nil}
+#endif
 #if DEVICECHECK
     // Aggregate diagnostics only. No coordinates, window text or camera data.
     var sidebarCheckState:String {
@@ -237,14 +472,15 @@ final class DesktopSession:NSObject {
                           y:screenBounds.minY+screenFrame.maxY-visible.maxY,width:visible.width,height:visible.height)
     }
     func screensChanged(_ screens:[NSScreen]) {
-        guard active else {return}
+        guard active else {syncBridgeScreen();return}
         // Repeated notifications alone do not invalidate a calibration.
         guard let screen = screens.first(where:{
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == screenID
-        }),screen.frame == screenFrame,CGDisplayBounds(screenID) == screenBounds else {
+        }),displayIdentity == .current(screenID),screen.frame == screenFrame,CGDisplayBounds(screenID) == screenBounds else {
             stop("屏幕已切换或尺寸已改变，请重新校准。");return
         }
         updateWorkArea(screen)
+        syncBridgeScreen()
     }
 
     func start(window:NSWindow,plan:TrackingPlan,mode:DesktopMode,intent:FollowIntent? = nil,notify:@escaping (String)->Void) {
@@ -263,13 +499,22 @@ final class DesktopSession:NSObject {
         generation += 1
         let id = generation
         screenID = number.uint32Value
+        displayIdentity = .current(screenID)
         screenBounds = CGDisplayBounds(screenID)
+        syncBridgeScreen()
         display.referenceScreen = screenBounds
         screenFrame = screen.frame
         let frame = screenFrame
         updateWorkArea(screen)
 #if !WINDOWTEST
         if following {
+#if TRACKING_ONLY || TRACKING_TEST
+            // Only the permission card may prompt, even if access changed since the click.
+            guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+                stop("请在使用与权限引导里开启摄像头。"); return
+            }
+            openPanel(frame, plan: plan, id: id)
+#else
             notify("正在核对相机权限。如有系统弹窗，请选择是否允许。")
             CameraStartup.authorizeFollow(isCurrent:{ [weak self] in
                 self?.generation == id && self?.active == true
@@ -280,6 +525,7 @@ final class DesktopSession:NSObject {
                 case .failure(let error):self.stop(error.message)
                 }
             }
+#endif
             return
         }
         if self.mode == .reference {
@@ -341,6 +587,7 @@ final class DesktopSession:NSObject {
             let center = menu.addItem(withTitle:"换了坐姿 · 看中心校正",action:#selector(recenter),keyEquivalent:"")
             center.target = self
         }
+        addMCPItem(to:menu)
         let stopItem = menu.addItem(withTitle:"结束注视，返回 GazeLab",action:#selector(end),keyEquivalent:"")
         stopItem.target = self
         item.menu = menu
@@ -469,14 +716,8 @@ final class DesktopSession:NSObject {
         panel.contentView = overlay
         panel.setFrame(frame,display:true)
         self.panel = panel
-        if following, intent == .enable, let p = profile, p.id == screenID,
-           p.frame == screenFrame, p.bounds == screenBounds, p.plan == plan {
-            map = p.map; referencePose = p.origin; seats = p.seats; drift = p.drift
-            poseAdvisor = p.advisor
-            wideOnly = p.wideOnly
-            if let quality = p.quality {qualityItem?.title = quality}
+        if restoreCalibration() {
             panel.orderFrontRegardless()
-            releaseCue(reusingProfile:true)
             startCamera(id)
             return
         }
@@ -651,13 +892,17 @@ final class DesktopSession:NSObject {
         panel?.collectingKeys = false
         if panel?.isKeyWindow == true {panel?.resignKey()}
         ready = true;display.cue = nil;started = now()
+        if intent != .calibrateOnly {syncBridgeScreen()}
         markerStatus("注视光圈","")
         guard let intent else {return}
         // Only a completed calibration or seat correction replaces the last good fit.
-        if !reusingProfile,let map,let referencePose,let seats,let drift {
-            profile = Profile(id:screenID,frame:screenFrame,bounds:screenBounds,plan:capturePlan,
-                              map:map,origin:referencePose,seats:seats,drift:drift,
-                              advisor:poseAdvisor,wideOnly:wideOnly,quality:qualityItem?.title)
+        if !reusingProfile, let displayIdentity, let map, let referencePose, let seats, let drift {
+            let fit = Profile(schemaVersion: 1, edgeTracking: ScreenMap.edgeTracking, display: displayIdentity,
+                              frame: screenFrame, bounds: screenBounds, plan: capturePlan,
+                              map: map, origin: referencePose, seats: seats, drift: drift,
+                              advisor: poseAdvisor, wideOnly: wideOnly)
+            profile = fit
+            calibrationStore.save(fit)
         }
         if intent == .calibrateOnly {stop("");return}
         if host?.isVisible == false {host?.makeKeyAndOrderFront(nil)}
@@ -687,6 +932,7 @@ final class DesktopSession:NSObject {
     }
     @objc func recenter() {
         guard active,mode == .reference,ready,adjustingSince == nil,!fixingSeat else {return}
+        bridge.clearGaze()
         if following {
             cancelHold()
             followPose.reset()
@@ -744,7 +990,11 @@ final class DesktopSession:NSObject {
                 }
                 let p = followPose.observeEye(frame.primary,map:map,drift:drift,seats:seats,
                                               at:t,aspect:screenBounds.width/screenBounds.height)
-                if followPose.changedSeat {clearFollow()}
+                if followPose.changedSeat {
+                    bridge.clearGaze()
+                    syncBridgeScreen()
+                    clearFollow()
+                }
                 let output = follow.observe(p,tracker:&followPose,eye:frame.primary,
                     votes:poseAdvisor?.predict(frame.primary),seats:seats,
                     correctionOrigin:poseAdvisor == nil ? nil : referencePose,wideOnly:wideOnly,
@@ -855,12 +1105,17 @@ final class DesktopSession:NSObject {
         listen()
     }
 
-    private func clearFollow() {
+    private func clearFollowSignal() {
+        if mcpEnabled {bridge.markUnavailable(at:now())}
         follow = PassiveRing()
-#if LIQUID_RING
-        display.ringMotion = RingMotion()
-#endif
         if display.livePoint != nil {display.livePoint = nil}
+    }
+
+    private func clearFollow() {
+        clearFollowSignal()
+#if LIQUID_RING || STEADY_RING
+        display.ringMotion.reset()
+#endif
     }
 
     // No app lookup, dwell, word detection or pointer interaction. Expire
@@ -873,7 +1128,18 @@ final class DesktopSession:NSObject {
             clearFollow();return
         }
         let next = output.point,approximate = output.approximate
-#if LIQUID_RING
+        if mcpEnabled {
+            if trackingReady, let next {
+                bridge.store.update(next, at:t, wide:output.wide, approximate:approximate)
+            } else {
+                bridge.markUnavailable(at:t)
+            }
+        }
+#if STEADY_RING
+        // Expire by capture time, but start animating only after inference.
+        display.ringMotion.observe(next,pendingJump:output.pendingJump,at:t,displayTime:now(),
+                                   aspect:screenBounds.width/screenBounds.height)
+#elseif LIQUID_RING
         display.ringMotion.observe(next,pendingJump:output.pendingJump,at:now(),
                                    aspect:screenBounds.width/screenBounds.height)
 #endif
@@ -885,16 +1151,37 @@ final class DesktopSession:NSObject {
         let status = output.wide ? "虚线圈 · 换姿估算" : (approximate ? "虚线圈 · 可能偏移":"注视光圈")
 #endif
         markerStatus(next == nil ? "等待视线" : status,"")
-        guard next != nil else {return}
         let id = generation
+#if STEADY_RING
+        guard display.ringMotion.visible else {return}
+        let staleGrace = RingMotion.steadyGrace
+        let remaining = max(0, staleGrace - (now()-display.ringMotion.lastValid))
+        let expire = DispatchWorkItem { [weak self] in
+            guard let self,self.generation == id,self.following else {return}
+            self.display.ringMotion.reset()
+        }
+        // The original signal timeout still runs at 160 ms. A new frame or
+        // explicit stop cancels both deadlines through the same work item.
+        if next != nil {
+            DispatchQueue.main.asyncAfter(deadline:.now()+FollowTracker.lifetime-age) { [weak self] in
+                guard !expire.isCancelled,let self,self.generation == id,self.following else {return}
+                self.followPose.timeout()
+                self.clearFollowSignal()
+                self.markerStatus("等待视线","")
+            }
+        }
+#else
+        guard next != nil else {return}
+        let remaining = FollowTracker.lifetime-age
         let expire = DispatchWorkItem { [weak self] in
             guard let self,self.generation == id,self.following else {return}
             self.followPose.timeout()
             self.clearFollow()
             self.markerStatus("等待视线","")
         }
+#endif
         stale = expire
-        DispatchQueue.main.asyncAfter(deadline:.now()+FollowTracker.lifetime-age,execute:expire)
+        DispatchQueue.main.asyncAfter(deadline:.now()+remaining,execute:expire)
     }
 
     private var pinHint:String {
@@ -924,6 +1211,7 @@ final class DesktopSession:NSObject {
         if mode == .gazeMarker {
             menu.addItem(withTitle:"恢复青圈跟随",action:#selector(resumePreview),keyEquivalent:"").target = self
         }
+        addMCPItem(to:menu)
         menu.addItem(withTitle:"结束注视，返回 GazeLab",action:#selector(end),keyEquivalent:"").target = self
         if mode == .gazeMarker {
             menu.insertItem(withTitle:"只移鼠标到紫圈，不点击",action:#selector(moveToPin),keyEquivalent:"",at:1).target = self
@@ -1201,6 +1489,7 @@ final class DesktopSession:NSObject {
     }
     @objc func end() {stop("桌面注视已结束")}
     func stop(_ message:String,show:Bool = true) {
+        bridge.clearGaze()
         guard active else {return}
 #if WINDOWTEST
         print("TEST session end",message)
@@ -1237,9 +1526,9 @@ final class DesktopSession:NSObject {
 #if WINDOWTEST
         if show {host?.orderFrontRegardless()}
 #else
-        if show {host?.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)}
+        if show, let host {host.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)}
 #endif
-        host = nil;notify?(message);notify = nil
+        host = nil;syncBridgeScreen();notify?(message);notify = nil
     }
 }
 

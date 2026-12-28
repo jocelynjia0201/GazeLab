@@ -224,3 +224,72 @@ extension MacDesktopSystem {
         isActive(item.owner) && VoiceAccess.allows(pid:item.owner) && MacControl.hasCaret(item) && isActive(item.owner)
     }
 }
+
+#if !SELFTEST && !WINDOWTEST
+extension MacControl {
+    // Called only by the serial bridge worker. Keep potentially slow AX calls off the UI thread.
+    static func gazeElement(at point: CGPoint) -> GazeElementGuard.Lookup {
+        let target = DispatchQueue.main.sync { () -> (WindowTarget, String, String, Bool)? in
+            guard let window = visibleWindow(point), window.pid != getpid(),
+                  let app = NSRunningApplication(processIdentifier: window.pid), !app.isTerminated else { return nil }
+            return (window, app.localizedName ?? "未知应用", app.bundleIdentifier ?? "", VoiceAccess.allows(pid: window.pid))
+        }
+        guard let (window, name, bundle, allowed) = target else { return .noElement }
+        guard allowed else { return .permissionRequired(name) }
+        let result = readGazeElement(point, in: window, appName: name, bundleID: bundle)
+        return DispatchQueue.main.sync {
+            guard visibleWindow(point) == window else { return .noElement }
+            return VoiceAccess.allows(pid: window.pid) ? result : .permissionRequired(name)
+        }
+    }
+
+    private static func readGazeElement(_ point: CGPoint, in visible: WindowTarget,
+                                        appName: String, bundleID: String) -> GazeElementGuard.Lookup {
+        let app = AXUIElementCreateApplication(visible.pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var hit: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
+        guard status == .success, let hit else { return .noElement }
+
+        // Do not read a single label until the complete chain through the owning window to the application
+        // has been verified. Missing parents, timeouts and cycles fail closed.
+        var node = hit
+        var roles = [GazeElementGuard.Role]()
+        var owningWindow: AXUIElement?
+        let deadline = now() + 0.6
+        for _ in 0..<64 {
+            var pid: pid_t = 0
+            guard now() < deadline, AXUIElementGetPid(node, &pid) == .success, pid == visible.pid else { return .noElement }
+            AXUIElementSetMessagingTimeout(node, 0.06)
+            guard let role = attribute(node, kAXRoleAttribute) as? String else { return .noElement }
+            if GazeElementGuard.Role(role: role, subrole: nil).sensitive { return .blockedSensitive }
+            var sub: CFTypeRef?
+            let code = AXUIElementCopyAttributeValue(node, kAXSubroleAttribute as CFString, &sub)
+            guard code == .attributeUnsupported || code == .noValue || (code == .success && sub is String)
+                else { return .noElement }
+            let kind = GazeElementGuard.Role(role: role, subrole: sub as? String)
+            if kind.sensitive { return .blockedSensitive }
+            roles.append(kind)
+            if role == kAXWindowRole && owningWindow == nil {
+                guard roles.count > 1 else { return .noElement }
+                owningWindow = node
+            }
+            if role == kAXApplicationRole {
+                guard let target = roles.first, let window = owningWindow,
+                      let owner = element(hit, kAXWindowAttribute), CFEqual(owner, window),
+                      frame(window) == visible.frame, let rect = frame(hit),
+                      rect.contains(point), visible.frame.contains(rect) else { return .noElement }
+                return .found(.init(appName: appName, bundleID: bundleID,
+                                    windowTitle: attribute(window, kAXTitleAttribute) as? String,
+                                    target: target, ancestors: Array(roles.dropFirst()),
+                                    title: attribute(hit, kAXTitleAttribute) as? String,
+                                    description: attribute(hit, kAXDescriptionAttribute) as? String, frame: rect))
+            }
+            guard let parent = element(node, kAXParentAttribute)
+                else { return .noElement }
+            node = parent
+        }
+        return .noElement
+    }
+}
+#endif

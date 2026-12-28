@@ -1,3 +1,107 @@
+# 2026-12-28 · GazeLab 2.16.5（40）修复 STEADY_RING 60fps 流畅度与动态死区
+
+针对 `2.16.4` 真机反馈的「移动时一卡一卡」问题，修复 `STEADY_RING` 的两处根因（仅改动显示层，不回流校准、点击或 MCP 真值）：
+
+- **分离捕获时间与动画播放时钟**（`Source/LiquidRing.swift`、`Source/DesktopSession.swift`）：保留相机捕获时间 `t` 用于 `dt` 与 `280ms` 防闪灭超时，动画补间起点改为推理完成后的当前显示时间 `now()`，恢复 `95ms / 145ms` 液态 60fps 补间，彻底修复因推理延迟导致补间提前过期、画面退化为 15fps 硬跳的问题。
+- **速度自适应死区**（`SteadyStability`）：静止时保持 `0.011`（~10pt）死区防抖，一旦眼球开始移动（速度 `≥ 0.14` 屏高/秒）死区平滑归零，消除慢速与中速移动中的停顿阶梯感；微调前端插值比例 `0.40` 让起步更连贯。
+
+### 离线检查与待验证项
+
+- **Swift 离线测试**：`./Source/test.command` **196 条 PASS** 全部通过（新增 3 档速度 `45ms` 推理延迟下的 60Hz 流畅度校验：最大单帧步长均 `< 45%` 原始相机步长且单调平滑；同时保持 180ms 眨眼 0 闪灭、280ms 离屏隐藏、静止抖动路径减少 **65.3%**、大扫视约 **117ms** 到位）。
+- **Python MCP 端到端测试**：`python3 Tests/test_mcp_server.py` **17/17 OK**。
+- **编译、终审与签名**：6 组 `-warnings-as-errors` 编译全部通过；Antigravity 自身模型完成逐行独立终审；`GAZELAB_OUTPUT=../GazeLab-2.16.5.app ./Source/build.command` 构建与 Apple Development 双向签名核对通过，既有 `.app` 备份（含 `2.16.4` 等）保持不变。
+- **待真机实测**：`2.16.5` 实机移动流畅度、静止防抖与暗光防闪灭手感待真机验证；大规模真人盲测与 Skydive 端到端实测尚未执行。
+
+---
+
+# 2026-12-28 · GazeLab 2.16.4（39）蓝圈防闪灭与 1€ 自适应防抖（`-D STEADY_RING`）
+
+针对真机反馈的「蓝圈一闪一灭且位置抖动」问题，在视觉显示层引入 `-D STEADY_RING`（仅影响被动显示，绝不回流校准、点击或 MCP 坐标真值，所有旧版行为与既有测试保持不变）：
+
+- **双层过期防闪灭**（`Source/LiquidRing.swift`、`Source/DesktopSession.swift`）：保留原始 `160ms` 信号与 MCP 真值超时，为被动显示层单独增加 `280ms` 短眨眼/掉帧与单帧跳点（`pendingJump`）宽限保持，消除暗光掉帧与单帧毛刺导致的频繁闪灭；持续丢失视线 `>= 280ms` 或主动停止/重校/切坐姿时依然立即隐藏。
+- **1€ 自适应防抖 + 柔性径向死区**（`SteadyStability`）：在 `0.013`（~12pt）柔性径向死区上对有符号速度做 One-Euro 低通滤波（`minCutoff = 1.1 Hz`、`beta = 18.0`、`dCutoff = 1.0 Hz`），静止注视时大幅抑制摄像头高频微抖，主动扫视时自动拉高截止频率快速跟手。
+- **文档完善**：在 `README.md` 与 `mcp/README.md` 补充无 Skydive 场景下配合 Antigravity、Claude Code（CC）、Cursor 与 Codex 使用本机 MCP 的完整步骤。
+
+### 离线检查与待验证项
+
+- **Swift 离线测试**：`./Source/test.command` **193 条 PASS** 全部通过（新增 `exerciseSteadyRing()` 量化验证：180ms 眨眼与反复单帧跳点 **0 闪灭**、280ms 精确隐藏、±0.022 20Hz 静止微抖总路径减少 **79.3%** 且 RMS 低于原版与原始输入、0.45 屏高大扫视约 **67ms** 到位）。
+- **Python MCP 端到端测试**：`python3 Tests/test_mcp_server.py` **17/17 OK**。
+- **编译、终审与签名**：6 组 `-warnings-as-errors` 编译（含 `-D STEADY_RING`）全部通过；Antigravity 自身模型完成逐行独立终审；`GAZELAB_OUTPUT=../GazeLab-2.16.4.app ./Source/build.command` 构建与 Apple Development 双向签名核对通过，既有 `.app` 备份（含 `2.16.3` 等）保持不变。
+- **待真机实测**：`2.16.4` 真机注视稳定性、暗光下是否仍有闪灭与扫视跟手感待实测；大规模真人盲测与 Skydive 端到端实测尚未执行。
+
+---
+
+# 2026-12-28 · GazeLab 2.16.3（38）固定 380×520 暗夜玻璃风窗口与清晰文案
+
+在 `2.16.2` 同壳三屏引导基础上，升级为**固定 `380×520` 暗夜玻璃光学风窗口**并修正看屏助手与 MCP 工具说明文案：
+
+- **严格固定窗口尺寸与底栏坐标**：窗口锁定为 `380×520`（顶栏 `48pt` + 中间内容区 `408pt` + 底栏 `64pt`），从第 1 屏、第 2 屏（含展开拖拽指引）、第 3 屏到日常主控制页窗口尺寸完全不变，底栏「上一步 / 稍后再校 / 主操作按钮」坐标零偏移。
+- **暗夜玻璃光学科技风**（`Source/Onboarding.swift`、`Source/UI.swift`）：锁定深色外观（`darkAqua`），新增 `OpticBackdropView` 深海暗蓝渐变 + 顶部青蓝与右下蓝紫径向光晕、半透明高光描边玻璃卡片（激活态带青蓝外发光）、带缓慢旋转外轨（遵循系统「减弱动态效果」）的多层脉冲蓝环 `GazeIcon`、电光蓝-青渐变主按钮与磨砂玻璃次按钮，以及主控制页顶部光学状态卡。
+- **消除看屏助手与 MCP 混淆**：明确写清「配合看屏助手（如 Skydive）只需开摄像头、无需 MCP」，「MCP 助手接口」及后两项权限仅在接入支持 MCP 的工具时按需开启。
+
+### 离线检查与待验证项
+
+- **Swift 离线测试**：`./Source/test.command` **188 条 PASS** 全部通过；窗口交互测试额外严格校验全流程窗口尺寸恒为 `380×520`、底栏按钮跨页坐标完全一致、所有控件与多行文本无重叠无裁切。
+- **Python MCP 端到端测试**：`python3 Tests/test_mcp_server.py` **17/17 OK**。
+- **编译、终审与签名**：5 组 `-warnings-as-errors` 编译全部通过；Antigravity 自身模型完成逐行独立终审；`GAZELAB_OUTPUT=../GazeLab-2.16.3.app ./Source/build.command` 构建与 Apple Development 双向签名核对通过，既有 `.app` 备份（含 `2.16.2` 等）保持不变。
+- **待真机实测**：`2.16.3` 暗夜玻璃视觉观感、旋转光环流畅度、拖拽授权与首次校准衔接待真机实测；大规模真人盲测与 Skydive 端到端实测尚未执行。
+
+---
+
+# 2026-12-28 · GazeLab 2.16.2（37）同壳三屏引导与无缝主控制窗
+
+在 `2.16.1` 跨重启校准持久化与本机只读 MCP 基础上，新增 **360px 同壳三屏 Onboarding 与统一主控制窗**：
+
+- **同壳三屏引导**（`Source/Onboarding.swift`、`Source/UI.swift`）：首次启动在同一个 `360px` 竖卡窗口内呈现「欢迎 → 开启权限 → 三步上手」，零 JSON/TOML 代码与开发术语，完成后记住状态并在原窗口内平滑切换为主控制页；随时可通过窗口右上角 `?` 或顶栏菜单「使用与权限引导…」重开。
+- **按需授权与可拖拽 `.app` 图标**：启动绝不自动请求相机或系统权限；摄像头由用户点击「允许」触发原生系统弹窗；屏幕录制与 macOS 27.3「系统与 App 保护覆盖」（旧版「辅助功能」）仅在点击「去开启」后才原地展开拖拽指引（基于 `NSDraggingSource` 拖出 `Bundle.main.bundleURL` 真实文件 URL，附「访达定位」兜底），窗口可见时每秒只读轮询并在授权后自动变绿收起。
+- **主控制窗无缝承接**：统一文案为「眼动追踪」与「MCP 助手接口（供 Cursor / Codex 等编程助手读取本机视线）」，所有副标完整换行不截断，底部按钮按是否已有保存校准自动在主按钮「开始首次校准」与次按钮「重新校准」间切换；第 3 屏点击「开始校准」直接衔接首次校准并在完成后自动进入追踪态。
+
+### 离线检查与待验证项
+
+- **Swift 离线测试**：`./Source/test.command` **188 条 PASS** 全部通过（新增引导导航/跳过/独立重启恢复、被动只读权限探测与设置路由、主界面状态文案与 4 种 MCP 权限摘要、`AppDragItem` 真实文件 URL 校验）。
+- **Python MCP 端到端测试**：`python3 Tests/test_mcp_server.py` **17/17 OK**。
+- **编译、终审与签名**：5 组 `-warnings-as-errors` 编译全部通过；Antigravity 独立代码终审将卡片/圆点/徽章改为动态 `draw(_:)` 外观绘制以原生适配 macOS 深色/浅色模式切换，为拖拽块补上虚线提示边框并修正结束回调更新顺序；`GAZELAB_OUTPUT=../GazeLab-2.16.2.app ./Source/build.command` 构建与 Apple Development 双向签名核对通过，既有 `.app` 备份保持不变。
+- **待真机实测**：`2.16.2` 首次弹出引导、在 macOS 27.3 拖出图标到「录屏与系统录音」及「系统与 App 保护覆盖」窗口的真实拖放接受情况、深色模式观感与首次校准后无缝进入追踪态待真机实测；大规模真人盲测与 Skydive 端到端实测尚未执行。
+
+---
+
+# 2026-12-25 · GazeLab 2.16.1（36）跨重启校准持久化与 2.16.0 MCP 真机自检
+
+在 `2.16.0` 全部四边框直达、宽姿态续跟与本机只读 MCP 基础上，新增**本机校准参数持久化**：
+
+- **跨重启免重新校准**：为 `ScreenMap`、`HeadPose`、`FollowDrift`、`FollowSeats`、`HeightEvidence`、`PoseAdvisor`、`VerticalMap`、`TrackingPlan` 实现带严格数值校验的 `Codable`；校准完成及“换了坐姿 · 看中心校正”后，仅将纯数学拟合参数（不含原始画面、音频或视线轨迹）通过 `openat`/`fstatat`/`renameat` 防软链原子写入 `~/Library/Application Support/GazeLab/calibration.json`（目录 `0700`、文件 `0600`、上限 `256 KB`）。
+- **物理显示器校验与防误覆盖**：按显示器硬件标识（`vendor/model/serial/builtin`）、屏幕 `frame/bounds`、追踪方案与 `edgeTracking` 校验匹配后方才复用；手动点击「校准」仍强制重新校准，中途取消保留旧档；应用菜单栏新增「清除已保存校准」（仅空闲且有已保存校准时可用），保持 `300×168` 极简小窗不变。
+
+### 离线检查与待验证项
+
+- **Swift 离线测试**：`./Source/test.command` **184 条 PASS** 全部通过（新增数学模型编解码往返、跨会话模拟重启复用、手动重校/取消保留/覆盖更新/坐姿微调、显示器与模式变化回退、坏 JSON/`NaN`/超大文件/软链安全拦截、菜单清除等测试）。
+- **Python MCP 端到端测试**：`python3 Tests/test_mcp_server.py` **17/17 OK**。
+- **编译、终审与签名**：5 组 `-warnings-as-errors` 编译全部通过；Antigravity 独立代码终审放宽 `ScreenMap` 回归系数与 `EyeAgreement` 斜率反序列化上界以避免真机合法拟合被保存前自检误拒；`GAZELAB_OUTPUT=../GazeLab-2.16.1.app ./Source/build.command` 构建与 Apple Development 双向签名核对通过，既有 `.app` 备份保持不变。
+- **`2.16.0` 真机 MCP 自检记录（macOS 27.3，用户本机单次验证）**：
+  - `--check`：成功连上本机 Socket 并返回实时/2 秒停顿注视坐标。
+  - `--save-test-crop`：开启「录屏与系统录音」后成功生成 `880 × 520` Retina 局部 PNG，蓝十字准星准确落在注视点且已排除自身蓝圈不遮挡画面。
+  - `--check-element`：在 macOS 27.3「系统与 App 保护覆盖」放行后成功识别目标应用窗口与控件矩形区域。
+- **待真机实测**：`2.16.1` 校准一次 → 彻底退出 → 重开应用免校准直接出蓝圈与菜单栏「清除已保存校准」待实机手测；大规模真人盲测与 Skydive 端到端实测尚未执行。
+
+---
+
+# 2026-12-25 · GazeLab 2.16.0（35）本机只读 MCP 扩展（M1–M3）
+
+在 `2.15.4` 全部四边框直达、近远对称宽姿态续跟与 2 秒倒计时基础上，完成本机只读 MCP 扩展（默认关闭，用户主动开启；支持极简小窗 `300×168`「本机 MCP」开关与菜单栏同步）：
+
+- **M1（纯内存焦点桥接与零依赖 MCP stdio 服务）**：新增 `Source/GazeBridge.swift`（2 秒稳定停顿缓冲 + 用户私有 `0700` 目录 / `0600` Unix Socket / `lstat` 防软链 / `getpeereid` 同用户 UID 校验 / 退出与关闭即刻删 Socket）及零第三方依赖 `mcp/gazelab_mcp.py`（`get_gaze_status`、`get_gaze_focus`、`--check`）。
+- **M2（按需局部截图与已授权只读控件）**：新增 `Source/GazeBridgeMedia.swift` 与 `MacControl.gazeElement`（纯内存 `GazeCropMath` 边缘安全裁切与可选蓝色准星、按需单帧 `ScreenCaptureKit` 排除自身窗口、无录屏权限友好返回 `screen_permission_required`；控件查询沿祖先链 fail-closed 硬拦截密码框 `AXSecureTextField` / `secure`、绝不读 `AXValue`、未授权应用返回 `permission_required`）；`mcp/gazelab_mcp.py` 新增 `get_gaze_crop`（标准 MCP `image` + `text` 返回）、`get_gaze_element` 及 `--save-test-crop` / `--check-element` CLI 自检。
+- **M3（成品打包与接入指南）**：新增 `GazeLab-2.16.0.app`（`build 35`）独立构建与 `mcp/README.md` 接入模板（覆盖 Antigravity / Claude Code / Codex / Cursor）。
+
+### 离线检查与待验证项
+
+- **Swift 离线测试**：`./Source/test.command` **181 条 PASS** 全部通过（含 16 项 `GazeBridge` / `GazeCropMath` / `GazeElementGuard` / 真实 Unix Socket 权限与媒体协议测试）。
+- **Python MCP 端到端测试**：`python3 Tests/test_mcp_server.py` **17/17 OK**（覆盖握手、4 工具 schema、在线/停顿/关闭/离线、PNG 图片返回、无权限与密码框拦截、非法参数与 CLI 自检）。
+- **编译、审查与签名**：5 组 `-warnings-as-errors` 编译全部通过；经独立代码终审修补 6 处边界细节；`GAZELAB_OUTPUT=../GazeLab-2.16.0.app ./Source/build.command` 构建与 Apple Development 双向签名核对通过，所有既有 `.app` 备份保持不变。
+- **待真机实测**：未启动 GUI、相机、真实录屏权限弹窗、真实第三方应用控件查询或 Skydive；需在已登录图形桌面打开 `GazeLab-2.16.0.app` 按 `mcp/README.md` 完成 3 步实机验证。
+
+---
+
 # 2026-12-24 · GazeLab 2.15.4（34）四边框直达与去中心收缩
 
 仅在 `2.15.4` 独立版启用 `-D EDGE_RING`：取消 `LiquidRing` 贴边 85–100 点内缩（允许蓝圈圆心直达四边与四角，外弧自然裁切），外圈校准锚点扩至 `0.07 / 0.93`（顶部中点保持 `0.30` 避开 4 种模拟顶栏），对岭回归增加受限无偏增益补偿（仅 `1 < gain ≤ 1.25` 且残差受控时生效），并为被动蓝圈加入四边 `±6%` 窄缓冲贴边（超出 `−0.06 ~ 1.06` 仍立刻隐藏）。点击规则与旧版行为未变。

@@ -89,6 +89,9 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let menu = NSMenu(), item = NSMenuItem(), submenu = NSMenu()
         menu.addItem(item);item.submenu = submenu
         submenu.addItem(withTitle:"退出 GazeLab",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        let gazeMenu = NSMenu(title:"注视")
+        menu.addItem(withTitle:"注视",action:nil,keyEquivalent:"").submenu = gazeMenu
+        desktop.addMCPItem(to:gazeMenu)
         NSApp.mainMenu = menu
 #if DEVICECHECK
         if CommandLine.arguments.dropFirst().elementsEqual(["--live-sidebar"]) {
@@ -203,7 +206,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         guard let closing = notification.object as? NSWindow,closing === window else {return}
         NSApp.terminate(nil)
     }
-    func applicationWillTerminate(_ notification:Notification){desktop.stop("",show:false);lab.stop()}
+    func applicationWillTerminate(_ notification:Notification){desktop.setMCPEnabled(false);desktop.stop("",show:false);lab.stop()}
     // Hiding the host to show a nonactivating panel also schedules AppKit's
     // last-window check. Only an actual close of the host should quit.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {false}

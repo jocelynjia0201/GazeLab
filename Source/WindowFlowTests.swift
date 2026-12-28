@@ -7,10 +7,153 @@ import AVFoundation
 #if TRACKING_TEST
 extension TrackingDelegate {
     func exerciseTrackingControls() {
-        window.contentView!.layoutSubtreeIfNeeded()
-        let controls = window.contentView!.subviews.filter {$0 is NSSwitch || $0 is NSButton}
-        precondition(controls.count == 2 && tracking.state == .off && calibrate.isEnabled && !desktop.active)
-        precondition(tracking.frame.width > 0 && calibrate.frame.width > 0 && !tracking.frame.intersects(calibrate.frame))
+        let shell = window
+        let initialSize = window.frame.size
+        func descendants(_ view: NSView) -> [NSView] {
+            if view is NSControl || view is AppDragSourceView || view is NSBox { return [view] }
+            return view.subviews.flatMap { descendants($0) }
+        }
+        func views() -> [NSView] { descendants(window.contentView!) }
+        func checkLayout() {
+            let page = window.contentView!
+            page.layoutSubtreeIfNeeded()
+            precondition(window === shell && window.frame.size == initialSize)
+            precondition(page.bounds == NSRect(x: 0, y: 0, width: 380, height: 520))
+            precondition(page.isFlipped && window.appearance?.name == .darkAqua)
+            func expect(_ view: NSView, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) {
+                precondition(view.convert(view.bounds, to: page) == NSRect(x: x, y: y, width: w, height: h))
+            }
+            let dividers = page.subviews.compactMap { $0 as? NSBox }
+            precondition(dividers.count == 2)
+            expect(dividers[0], 0, 47, 380, 1)
+            expect(dividers[1], 0, 456, 380, 1)
+            let state = MainControlState(ready: desktop.trackingReady, saved: desktop.hasSavedCalibration)
+            switch onboarding.mode {
+            case .onboarding(let step):
+                expect(button(onboarding.primaryTitle(saved: state.saved)), 236, 471, 124, 34)
+                if step != .welcome { expect(button("上一步"), 20, 471, 82, 34) }
+                if step == .usage && !state.saved { expect(button("稍后再校"), 138, 471, 88, 34) }
+            case .main:
+                expect(calibrate, 20, 469, 340, 38)
+                precondition(calibrate.primary == !state.saved)
+                precondition(label(state.bannerTitle) && label(state.bannerSubtitle))
+                precondition(label("给支持 MCP 的工具读取本机视线；看屏助手无需开启"))
+            }
+
+            // Include containers, icons and badges, stopping at native control internals.
+            func checkChildren(_ parent: NSView) {
+                for (index, view) in parent.subviews.enumerated() {
+                    let rect = view.frame
+                    guard !rect.isEmpty, parent.bounds.contains(rect) else {
+                        print("FAIL outside", onboarding.mode, view, rect, parent.bounds)
+                        exit(1)
+                    }
+                    if parent === page {
+                        precondition(rect.maxY <= 48 || (rect.minY >= 48 && rect.maxY <= 456) || rect.minY >= 456)
+                    }
+                    for other in parent.subviews.dropFirst(index+1) where rect.intersects(other.frame) {
+                        print("FAIL overlap", onboarding.mode, view, rect, other, other.frame)
+                        exit(1)
+                    }
+                    if let button = view as? SetupButton, !button.title.isEmpty {
+                        let needed = button.captionSize(width: rect.width)
+                        precondition(needed.width <= rect.width && needed.height <= rect.height, button.title)
+                    } else if let field = view as? NSTextField, let cell = field.cell {
+                        let needed = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: rect.width, height: 1000))
+                        precondition(ceil(needed.height) <= rect.height && ceil(needed.width) <= rect.width, field.stringValue)
+                    }
+                    if !(view is NSControl || view is NSBox) { checkChildren(view) }
+                }
+            }
+            checkChildren(page)
+        }
+        func label(_ text: String) -> Bool {
+            views().compactMap { $0 as? NSTextField }.contains { $0.stringValue == text }
+        }
+        func button(_ title: String, tag: Int? = nil) -> NSButton {
+            guard let button = views().compactMap({ $0 as? NSButton }).first(where: {
+                $0.title == title && (tag == nil || tag == $0.tag)
+            }) else { print("FAIL missing button", title, onboarding.mode); exit(1) }
+            return button
+        }
+        func click(_ title: String, tag: Int? = nil) {
+            let item = button(title, tag: tag)
+            precondition(item.isEnabled && item.sendAction(item.action, to: item.target))
+            checkLayout()
+        }
+        func dragCount() -> Int { views().filter { $0 is AppDragSourceView }.count }
+
+        precondition(onboarding.mode == .onboarding(.welcome) && label("用眼神给 AI 指路"))
+        precondition(label("在屏幕上绘制一道低延迟液态蓝圈，看着想问的内容，直接说「帮我看这里」。"))
+        checkLayout()
+        click("开始设置")
+        precondition(label("配合看屏助手（如 Skydive）只需开「摄像头」；后两项仅在接 MCP 客户端时按需开启。"))
+        precondition(label(SetupPermission.screen.detail) && label(SetupPermission.controls.detail))
+        precondition(onboarding.mode == .onboarding(.permissions) && dragCount() == 0)
+        click("去开启", tag: SetupPermission.screen.rawValue)
+        precondition(onboarding.guide == .screen && dragCount() == 1)
+        click("去开启", tag: SetupPermission.controls.rawValue)
+        precondition(onboarding.guide == .controls && dragCount() == 1)
+        testPermissions.controls = true
+        refreshPermissions()
+        precondition(dragCount() == 0 && label("✓ 已开启"))
+        checkLayout()
+        testPermissions = OnboardingPermissions(camera: .denied)
+        refreshPermissions()
+        precondition(button("去设置").isEnabled)
+        checkLayout()
+        click("下一步")
+        precondition(onboarding.mode == .onboarding(.usage))
+        precondition(label("看屏助手（如 Skydive）直接看蓝圈即可；支持 MCP 的工具再按需开启「MCP 接口」"))
+        click("稍后再校")
+        precondition(onboarding.mode == .main && calibrate.title == "开始首次校准")
+        precondition(label("尚未校准 · 开启时将先进行一次校准"))
+        precondition(tracking.state == .off && mcpSwitch.state == .off && calibrate.isEnabled && !desktop.active)
+        precondition([tracking, mcpSwitch, calibrate].allSatisfy { $0.window === shell })
+        let appMenu = NSApp.mainMenu!.items[0].submenu!
+        let guide = appMenu.items.first { $0.title == "使用与权限引导…" }!
+        precondition(validateMenuItem(guide) && button("?").accessibilityLabel() == "使用与权限引导")
+        click("?")
+        precondition(onboarding.mode == .onboarding(.welcome))
+        click("", tag: 3)
+        click("上一步")
+        precondition(onboarding.mode == .onboarding(.permissions))
+        click("跳过")
+        precondition(NSApp.sendAction(guide.action!, to: guide.target, from: guide))
+        precondition(onboarding.mode == .onboarding(.welcome))
+        click("跳过")
+        click(testPermissions.summary)
+        precondition(onboarding.mode == .onboarding(.permissions) && dragCount() == 0)
+        click("跳过")
+        click("开始首次校准")
+        precondition(!desktop.active && onboarding.mode == .onboarding(.permissions))
+        testPermissions = OnboardingPermissions(camera: .authorized, screen: true, controls: true)
+        refreshPermissions()
+        checkLayout()
+        click("跳过")
+        precondition(label("屏幕录制 ✓ · 控件读取 ✓"))
+        testPermissions.screen = false
+        refreshPermissions()
+        checkLayout()
+        testPermissions.controls = false
+        refreshPermissions()
+        checkLayout()
+        print("PASS unified window: steps, drag guides, help, menu, permission link and camera gate")
+        func toggleMCPControl(_ value: NSControl.StateValue) {
+            mcpSwitch.state = value
+            precondition(mcpSwitch.sendAction(mcpSwitch.action,to:mcpSwitch.target))
+            precondition(desktop.mcpEnabled == (value == .on) && mcpSwitch.state == value)
+            checkLayout()
+        }
+        let menu = NSMenu()
+        desktop.addMCPItem(to:menu)
+        precondition(!desktop.mcpEnabled && menu.items.first?.state == .off)
+        toggleMCPControl(.on)
+        precondition(menu.items.first?.state == .on)
+        menu.performActionForItem(at:0)
+        checkLayout()
+        precondition(!desktop.mcpEnabled && mcpSwitch.state == .off)
+        precondition(!desktop.active && tracking.state == .off && calibrate.isEnabled)
         func toggle(_ state:NSControl.StateValue) {
             tracking.state = state
             precondition(tracking.sendAction(tracking.action,to:tracking.target))
@@ -37,11 +180,20 @@ extension TrackingDelegate {
         precondition(desktop.testCue == ScreenMap.full.first && desktop.testMessage.contains("重试"))
         complete()
         precondition(desktop.trackingReady && tracking.state == .on && calibrate.isEnabled)
+        precondition(!button("?").isEnabled && !validateMenuItem(guide))
+        precondition(label("液态蓝圈运行中 · 按 Esc 随时停止"))
+        checkLayout()
+        click(testPermissions.summary)
+        precondition(desktop.trackingReady && onboarding.mode == .onboarding(.permissions))
+        click("跳过")
+        toggleMCPControl(.on)
+        toggleMCPControl(.off)
+        precondition(desktop.trackingReady && tracking.state == .on && calibrate.isEnabled)
         desktop.recenter()
         precondition(!window.isVisible && !desktop.trackingReady)
         confirm(CGPoint(x:0.5,y:0.5))
         precondition(window.isVisible && desktop.trackingReady)
-        print("PASS tracking UI: two controls, failed hold retry, 9+4 confirmations, recenter")
+        print("PASS tracking UI: three controls, MCP on/off, failed hold retry, 9+4 confirmations, recenter")
         calibrate.performClick(nil)
         complete()
         precondition(desktop.trackingReady && tracking.state == .on)
@@ -70,6 +222,37 @@ extension TrackingDelegate {
         toggle(.on)
         precondition(desktop.trackingReady && desktop.testCue == nil && window.isVisible)
         toggle(.off)
+        let restarted = DesktopSession(calibrationPath:desktop.testCalibrationPath)
+        restarted.start(window:window,plan:.recommended,mode:.followRing,intent:.enable) { _ in }
+        precondition(restarted.trackingReady && restarted.testCue == nil)
+        restarted.end()
+        let clear = NSApp.mainMenu!.items[0].submenu!.items.first { $0.title == "清除已保存校准" }!
+        precondition(validateMenuItem(clear))
+        precondition(calibrate.title == "重新校准" && label("已记住校准 ✓ · 开启即显示蓝圈"))
+        checkLayout()
+        click("?")
+        click("", tag: 3)
+        click("进入主界面")
+        precondition(!desktop.active && onboarding.mode == .main)
+        toggle(.on)
+        precondition(!validateMenuItem(clear))
+        toggle(.off)
+        precondition(NSApp.sendAction(clear.action!, to:clear.target, from:clear))
+        precondition(!validateMenuItem(clear))
+        precondition(calibrate.title == "开始首次校准" && label("尚未校准 · 开启时将先进行一次校准"))
+        checkLayout()
+        toggle(.on)
+        precondition(desktop.testCue == ScreenMap.full.first)
+        desktop.end()
+        click("?")
+        click("", tag: 3)
+        click("开始校准")
+        precondition(onboarding.mode == .main && !validateMenuItem(guide))
+        complete()
+        precondition(desktop.trackingReady && tracking.state == .on)
+        checkLayout()
+        toggle(.off)
+        desktop.cleanTestCalibration()
         print("PASS tracking UI: recalibrate while on/off, stop, sleep during calibration, memory reuse, reuse after cancellation, no speech")
         NSApp.terminate(nil)
     }
@@ -925,7 +1108,9 @@ extension Delegate {
         check(!desktop.testOverlay,"menu hide")
         menu.performActionForItem(at:3)
         check(desktop.testOverlay && desktop.testPreview != nil && desktop.testMarker == nil,"menu resume")
-        menu.performActionForItem(at:4)
+        let exitIndex = menu.indexOfItem(withTitle:"结束注视，返回 GazeLab")
+        precondition(exitIndex >= 0)
+        menu.performActionForItem(at:exitIndex)
         check(!desktop.active && desktop.testMenu == nil,"menu exit")
         desktop.testConflicts([])
         print("PASS simulated shortcut conflicts, preview timeout, menu pin after 2s, hide, resume and stop")

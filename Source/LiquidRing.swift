@@ -89,7 +89,60 @@ private struct RingStability {
     }
 }
 
+// One Euro on a radial soft threshold. Filter signed velocity so tiny
+// back-and-forth movements cancel instead of raising the cutoff at rest.
+private struct SteadyStability {
+    private static let deadzone = 0.011
+    private static let minCutoff = 1.25, beta = 20.0, dCutoff = 1.2
+    private var previous: CGPoint?
+    private var velocity = CGPoint.zero
+    private var output = CGPoint.zero
+
+    mutating func update(_ point: CGPoint, dt: Double) -> CGPoint {
+        defer { previous = point }
+        guard let previous, dt > 0, dt < RingMotion.steadyGrace else {
+            velocity = .zero
+            output = point
+            return point
+        }
+        func alpha(_ cutoff: Double) -> Double {
+            1 / (1 + 1 / (2 * .pi * cutoff * dt))
+        }
+        let derivativeGain = alpha(Self.dCutoff)
+        velocity.x += derivativeGain * ((point.x-previous.x)/dt - velocity.x)
+        velocity.y += derivativeGain * ((point.y-previous.y)/dt - velocity.y)
+
+        let dx = point.x-output.x, dy = point.y-output.y
+        let distance = hypot(dx,dy)
+        let speed = hypot(velocity.x,velocity.y)
+        let activeDeadzone = Self.deadzone * max(0, 1 - speed / 0.14)
+        guard distance > activeDeadzone else { return output }
+        let cutoff = Self.minCutoff + Self.beta * speed
+        let gain = alpha(cutoff) * (distance-activeDeadzone) / distance
+        output.x += gain * dx
+        output.y += gain * dy
+        return output
+    }
+}
+
 struct RingMotion {
+    static let steadyGrace = 0.28
+#if STEADY_RING
+    private static let defaultSteady = true
+#else
+    private static let defaultSteady = false
+#endif
+    let steady: Bool
+    private var steadyStability = SteadyStability()
+
+    init(steady: Bool = RingMotion.defaultSteady) {
+        self.steady = steady
+    }
+
+    mutating func reset() {
+        self = Self(steady:steady)
+    }
+
     private struct Step {
         let from, to: CGPoint
         let time, duration: Double
@@ -97,33 +150,45 @@ struct RingMotion {
     private var steps: [Step] = []
     private var target: CGPoint?
     private var stability = RingStability()
-    private var lastValid = -Double.infinity
+    private(set) var lastValid = -Double.infinity
     private(set) var visible = false
     static let settle = 0.175
     var end: Double { steps.last.map { $0.time+$0.duration } ?? -.infinity }
 
-    // A single valid but unconfirmed jump is blank just like the original.
-    // Only a confirmed landing may animate. Never join across a signal loss.
-    mutating func observe(_ point: CGPoint?, pendingJump: Bool, at time: Double, aspect: Double) {
-        guard time.isFinite, aspect.isFinite, aspect > 0 else { self = Self(); return }
-        if time-lastValid >= FollowTracker.lifetime || time < lastValid { self = Self() }
+    // Missing frames never advance the last confirmed position or its clock.
+    mutating func observe(_ point: CGPoint?, pendingJump: Bool, at time: Double,
+                          displayTime: Double? = nil, aspect: Double) {
+        let renderTime = displayTime ?? time
+        guard time.isFinite, renderTime.isFinite, aspect.isFinite, aspect > 0 else { reset(); return }
+        let dt = time-lastValid
+        if dt >= (steady ? Self.steadyGrace : FollowTracker.lifetime) || dt < 0 {
+            reset()
+        }
         guard let point else {
+            if steady { return }
             if pendingJump && visible {
                 visible = false
-            } else { self = Self() }
+            } else { reset() }
             return
         }
-        guard (0...1).contains(point.x), (0...1).contains(point.y) else { self = Self(); return }
+        guard (0...1).contains(point.x), (0...1).contains(point.y) else { reset(); return }
+        if steady && dt == 0 { reset() }
         lastValid = time
         visible = true
-        steps.removeAll { time-$0.time >= $0.duration }
+        steps.removeAll { renderTime-$0.time >= $0.duration }
         let p = CGPoint(x:point.x*aspect,y:point.y)
-        let next = stability.update(p,at:time)
+        let next = steady ? steadyStability.update(p,dt:dt) : stability.update(p,at:time)
         if let target, next != target {
             // Nearby directed moves need only a short tween. Keep both
             // ends ordered in time even if an earlier stretch is unfinished.
-            let duration = max(end-time,stability.shortMove ? 0.028:Self.settle)
-            steps.append(Step(from:target,to:next,time:time,duration:duration))
+            let tween: Double
+            if steady {
+                tween = hypot(next.x-target.x,next.y-target.y) < 0.04 ? 0.095 : 0.145
+            } else {
+                tween = stability.shortMove ? 0.028 : Self.settle
+            }
+            let duration = max(end-renderTime,tween)
+            steps.append(Step(from:target,to:next,time:renderTime,duration:duration))
         }
         target = next
     }
@@ -142,7 +207,7 @@ struct RingMotion {
             }
             return p
         }
-        return (position(0.32),position(1))
+        return (position(steady ? 0.40 : 0.32),position(1))
     }
 }
 
@@ -217,7 +282,7 @@ struct RingContour {
     }
 }
 
-#if LIQUID_RING
+#if LIQUID_RING || STEADY_RING
 struct LiquidRing: View {
     let motion: RingMotion
     let approximate: Bool

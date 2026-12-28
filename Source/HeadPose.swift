@@ -1,9 +1,9 @@
 import Foundation
 import CoreGraphics
 
-// All geometry is local to a session. Eye landmarks are in image coordinates
+// Eye landmarks are in image coordinates
 // with positive Y up. Sampling the camera buffer uses positive Y down.
-struct HeadPose {
+struct HeadPose: Equatable {
     var center:CGPoint
     var span:Double
     var roll:Double
@@ -178,14 +178,14 @@ struct PoseAdjustment {
 // effects from changes WITHIN fixations. Between-target changes are confounded
 // with where the person looks. Never adapt to our own predictions in use.
 struct FollowDrift {
-    private let origin:HeadPose
+    let origin:HeadPose
     let height:HeightEvidence
     private struct Record {
         let pose:Vec
         let delta:CGPoint
         let group:Int
     }
-    private struct Axis {
+    private struct Axis: Codable {
         let weights:Vec
         let bounds:Vec
         func unbounded(_ features:Vec)->Double {
@@ -285,9 +285,9 @@ struct FollowDrift {
 }
 
 // Keep the initial pose and up to three explicitly confirmed centre fixes.
-// All live in RAM for this session. A predicted gaze can never create a fix.
+// A predicted gaze can never create a fix.
 struct FollowSeats {
-    struct Seat {
+    struct Seat: Codable {
         let pose:HeadPose
         let offset:CGPoint
         var index = 0
@@ -337,5 +337,50 @@ struct FollowSeats {
             span:mix(base.span,b.pose.span),roll:mix(base.roll,b.pose.roll),yaw:mix(base.yaw,b.pose.yaw),
             pitch:mix(base.pitch,b.pose.pitch))
         return Seat(pose:blended,offset:CGPoint(x:mix(a.offset.x,b.offset.x),y:mix(a.offset.y,b.offset.y)),index:index)
+    }
+}
+
+extension HeadPose: Codable {
+    init(from decoder:Decoder) throws {
+        do {
+            let c = try decoder.container(keyedBy:CodingKeys.self)
+            center = try c.decode(CGPoint.self,forKey:.center)
+            span = try c.decode(Double.self,forKey:.span)
+            roll = try c.decode(Double.self,forKey:.roll)
+            yaw = try c.decode(Double.self,forKey:.yaw)
+            pitch = try c.decode(Double.self,forKey:.pitch)
+            guard abs(center.x) <= 65536, abs(center.y) <= 65536,
+                  (0.001...65536).contains(span), abs(roll) <= .pi/2,
+                  abs(yaw) <= .pi, abs(pitch) <= .pi else {throw invalidCalibration(decoder)}
+        } catch {throw invalidCalibration(decoder)}
+    }
+}
+
+extension FollowDrift: Codable {
+    init(from decoder:Decoder) throws {
+        do {
+            let c = try decoder.container(keyedBy:CodingKeys.self)
+            origin = try c.decode(HeadPose.self,forKey:.origin)
+            height = try c.decode(HeightEvidence.self,forKey:.height)
+            x = try c.decodeIfPresent(Axis.self,forKey:.x)
+            y = try c.decodeIfPresent(Axis.self,forKey:.y)
+            guard [x,y].compactMap({$0}).allSatisfy({axis in
+                axis.weights.count == 6 && axis.bounds.count == 6 &&
+                axis.weights.allSatisfy({abs($0) <= 1.5}) &&
+                axis.bounds.allSatisfy({(0...0.32).contains($0)})
+            }) else {throw invalidCalibration(decoder)}
+        } catch {throw invalidCalibration(decoder)}
+    }
+}
+
+extension FollowSeats: Codable {
+    init(from decoder:Decoder) throws {
+        do {
+            let c = try decoder.container(keyedBy:CodingKeys.self)
+            seats = try c.decode([Seat].self,forKey:.seats)
+            guard (1...4).contains(seats.count), seats.allSatisfy({
+                $0.index == 0 && abs($0.offset.x) <= 1 && abs($0.offset.y) <= 0.22
+            }) else {throw invalidCalibration(decoder)}
+        } catch {throw invalidCalibration(decoder)}
     }
 }

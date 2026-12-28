@@ -9,7 +9,10 @@ version=2.14
 build=28
 minimal=0
 if [[ "$app" == "../GazeLab-2.15.1.app" || "$app" == "../GazeLab-2.15.2.app" ||
-      "$app" == "../GazeLab-2.15.3.app" || "$app" == "../GazeLab-2.15.4.app" ]]; then
+      "$app" == "../GazeLab-2.15.3.app" || "$app" == "../GazeLab-2.15.4.app" ||
+      "$app" == "../GazeLab-2.16.0.app" || "$app" == "../GazeLab-2.16.1.app" ||
+      "$app" == "../GazeLab-2.16.2.app" || "$app" == "../GazeLab-2.16.3.app" ||
+      "$app" == "../GazeLab-2.16.4.app" || "$app" == "../GazeLab-2.16.5.app" ]]; then
     minimal=1
 fi
 if [[ "$app" == "../GazeLab-2.14.1.app" || "$app" == "../GazeLab-2.15.app" || "$minimal" == 1 ]]; then
@@ -31,6 +34,24 @@ if [[ "$app" == "../GazeLab-2.14.1.app" || "$app" == "../GazeLab-2.15.app" || "$
         elif [[ "$app" == "../GazeLab-2.15.4.app" ]]; then
             version=2.15.4
             build=34
+        elif [[ "$app" == "../GazeLab-2.16.0.app" ]]; then
+            version=2.16.0
+            build=35
+        elif [[ "$app" == "../GazeLab-2.16.1.app" ]]; then
+            version=2.16.1
+            build=36
+        elif [[ "$app" == "../GazeLab-2.16.2.app" ]]; then
+            version=2.16.2
+            build=37
+        elif [[ "$app" == "../GazeLab-2.16.3.app" ]]; then
+            version=2.16.3
+            build=38
+        elif [[ "$app" == "../GazeLab-2.16.4.app" ]]; then
+            version=2.16.4
+            build=39
+        elif [[ "$app" == "../GazeLab-2.16.5.app" ]]; then
+            version=2.16.5
+            build=40
         fi
         if [[ "${GAZELAB_CHAT_CHECK:-0}" == "1" || "${GAZELAB_CONTROL_CHECK:-0}" == "1" || "${GAZELAB_DEVICE_CHECK:-0}" == "1" ]]; then
             echo "$version 极简追踪版不能与专项检查模式混合构建。" >&2
@@ -87,11 +108,14 @@ if [[ "$trial" == 1 ]]; then
     if [[ "$minimal" == 1 ]]; then
         flags+=(-D TRACKING_ONLY)
     fi
-    if [[ "$version" == "2.15.3" || "$version" == "2.15.4" ]]; then
+    if [[ "$version" == "2.15.3" || "$version" == "2.15.4" || "$version" == "2.16.0" || "$version" == "2.16.1" || "$version" == "2.16.2" || "$version" == "2.16.3" || "$version" == "2.16.4" || "$version" == "2.16.5" ]]; then
         flags+=(-D SOLID_RING)
     fi
-    if [[ "$version" == "2.15.4" ]]; then
+    if [[ "$version" == "2.15.4" || "$version" == "2.16.0" || "$version" == "2.16.1" || "$version" == "2.16.2" || "$version" == "2.16.3" || "$version" == "2.16.4" || "$version" == "2.16.5" ]]; then
         flags+=(-D EDGE_RING)
+    fi
+    if [[ "$version" == "2.16.4" || "$version" == "2.16.5" ]]; then
+        flags+=(-D STEADY_RING)
     fi
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" -c "Set :CFBundleVersion $build" "$bundle/Contents/Info.plist"
     resources="$bundle/Contents/Resources"

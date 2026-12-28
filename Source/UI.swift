@@ -3,45 +3,69 @@ import Cocoa
 import UniformTypeIdentifiers
 
 #if TRACKING_ONLY || TRACKING_TEST
-@MainActor final class TrackingDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+import AVFoundation
+
+@MainActor final class TrackingDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let desktop = DesktopSession()
     let tracking = NSSwitch()
-    let calibrate = NSButton(title:"校准",target:nil,action:nil)
-    let window = NSWindow(contentRect:NSRect(x:0,y:0,width:300,height:132),
-                          styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
+    let mcpSwitch = NSSwitch()
+    let calibrate = SetupButton(title:"校准",target:nil,action:nil)
+    static let windowWidth: CGFloat = 380
+    static let windowHeight: CGFloat = 520
+    let window = NSWindow(contentRect:NSRect(x:0,y:0,width:TrackingDelegate.windowWidth,height:TrackingDelegate.windowHeight),
+                          styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
     private var keys: Any?
+    private var permissionTimer: Timer?
+#if TRACKING_TEST && WINDOWTEST
+    static let testSuite = "GazeLab.window." + UUID().uuidString
+    var onboarding = OnboardingModel(store: OnboardingStore(defaults: UserDefaults(suiteName: TrackingDelegate.testSuite)!))
+    var testPermissions = OnboardingPermissions()
+    private func snapshot() -> OnboardingPermissions { testPermissions }
+#else
+    var onboarding = OnboardingModel(store: OnboardingStore())
+    private func snapshot() -> OnboardingPermissions { .snapshot() }
+#endif
+
+    @objc private func clearCalibration() {
+        guard !desktop.active else {return}
+        desktop.clearSavedCalibration()
+        render()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(clearCalibration): return !desktop.active && desktop.hasSavedCalibration
+        case #selector(openGuide): return !desktop.active
+        default: return true
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String
         window.title = version.flatMap { $0.isEmpty ? nil : "GazeLab \($0)" } ?? "GazeLab"
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.delegate = self
         window.isReleasedWhenClosed = false
-        let label = NSTextField(labelWithString:"眼动追踪")
-        label.font = .systemFont(ofSize:15,weight:.medium)
-        tracking.setAccessibilityLabel(label.stringValue)
+        tracking.setAccessibilityLabel("眼动追踪")
         tracking.state = .off
         tracking.target = self
         tracking.action = #selector(toggleTracking)
+        mcpSwitch.setAccessibilityLabel("MCP 助手接口")
+        mcpSwitch.toolTip = "允许当前用户的本机程序只读查询蓝圈位置和最近两秒的停顿点"
+        mcpSwitch.state = .off
+        mcpSwitch.target = self
+        mcpSwitch.action = #selector(toggleMCP)
+        desktop.mcpChanged = { [weak self] enabled in
+            self?.mcpSwitch.state = enabled ? .on : .off
+            if self?.onboarding.mode == .main { self?.render() }
+        }
         calibrate.target = self
         calibrate.action = #selector(startCalibration)
         calibrate.controlSize = .large
         calibrate.bezelStyle = .rounded
-        calibrate.bezelColor = .controlAccentColor
-        let content = NSView(frame:window.contentLayoutRect)
-        window.contentView = content
-        for view in [label,tracking,calibrate] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:24),
-            label.centerYAnchor.constraint(equalTo:tracking.centerYAnchor),
-            tracking.topAnchor.constraint(equalTo:content.topAnchor,constant:24),
-            tracking.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-24),
-            calibrate.leadingAnchor.constraint(equalTo:label.leadingAnchor),
-            calibrate.trailingAnchor.constraint(equalTo:tracking.trailingAnchor),
-            calibrate.bottomAnchor.constraint(equalTo:content.bottomAnchor,constant:-21)
-        ])
+        render()
         let screen = NSScreen.screens.first { screen in
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {return false}
             return CGDisplayIsBuiltin(id.uint32Value) != 0
@@ -51,6 +75,8 @@ import UniformTypeIdentifiers
         }
         let menu = NSMenu(), appMenu = NSMenu()
         menu.addItem(withTitle:"GazeLab",action:nil,keyEquivalent:"").submenu = appMenu
+        appMenu.addItem(withTitle:"使用与权限引导…",action:#selector(openGuide),keyEquivalent:"").target = self
+        appMenu.addItem(withTitle:"清除已保存校准",action:#selector(clearCalibration),keyEquivalent:"").target = self
         appMenu.addItem(withTitle:"退出 GazeLab",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         NSApp.mainMenu = menu
         NotificationCenter.default.addObserver(self,selector:#selector(screensChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
@@ -69,8 +95,105 @@ import UniformTypeIdentifiers
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)
 #endif
+        updatePolling()
     }
 
+    private func render() {
+        window.contentView = makePage()
+        updatePolling()
+    }
+
+    private var shouldPoll: Bool {
+        guard onboarding.pollsPermissions && window.isVisible && !window.isMiniaturized && !NSApp.isHidden else { return false }
+#if WINDOWTEST
+        return true // The test window is deliberately transparent.
+#else
+        return window.occlusionState.contains(.visible)
+#endif
+    }
+
+    private func updatePolling() {
+        guard shouldPoll else {
+            permissionTimer?.invalidate()
+            permissionTimer = nil
+            return
+        }
+        guard permissionTimer == nil else { return }
+        permissionTimer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(refreshPermissions), userInfo: nil, repeats: true)
+        refreshPermissions()
+    }
+
+    @objc func refreshPermissions() {
+        guard shouldPoll else { updatePolling(); return }
+        let latest = snapshot()
+        guard latest != onboarding.permissions else { return }
+        onboarding.update(latest)
+        render()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) { updatePolling() }
+    func windowDidMiniaturize(_ notification: Notification) { updatePolling() }
+    func windowDidDeminiaturize(_ notification: Notification) { updatePolling() }
+    func applicationDidHide(_ notification: Notification) { updatePolling() }
+    func applicationDidUnhide(_ notification: Notification) { updatePolling() }
+
+    @objc func selectStep(_ sender: NSButton) {
+        guard let step = OnboardingModel.Step(rawValue: sender.tag) else { return }
+        onboarding.show(step)
+        render()
+    }
+
+    @objc func openGuide() {
+        guard !desktop.active else { return }
+        onboarding.reopen()
+        render()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func openPermissions() {
+        guard !desktop.active || desktop.trackingReady else { return }
+        onboarding.jumpToPermissions()
+        render()
+    }
+
+    @objc func skipGuide() { onboarding.skip(); render() }
+    @objc func previousStep() { onboarding.previous(); render() }
+    @objc func nextStep() {
+        let start = onboarding.next(saved: desktop.hasSavedCalibration)
+        if start && snapshot().camera != .authorized { openPermissions(); return }
+        render()
+        if start { begin(.enable) }
+    }
+
+    @objc func permissionClicked(_ sender: NSButton) {
+        guard onboarding.mode == .onboarding(.permissions),
+              let permission = SetupPermission(rawValue: sender.tag) else { return }
+        onboarding.update(snapshot())
+        guard !onboarding.permissions.granted(permission) else { render(); return }
+        onboarding.expand(permission)
+        render()
+#if !WINDOWTEST
+        if permission == .camera && onboarding.permissions.camera == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
+                DispatchQueue.main.async { self?.refreshPermissions() }
+            }
+            return
+        }
+        if permission == .screen { _ = CGRequestScreenCaptureAccess() }
+        NSWorkspace.shared.open(permission.settingsURL(scoped: VoiceAccess.scoped))
+#endif
+    }
+
+    @objc func revealApp() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    @objc private func toggleMCP() {
+        if !desktop.setMCPEnabled(mcpSwitch.state == .on) {
+            mcpSwitch.state = .off
+            desktop.showMCPError()
+        }
+    }
     @objc private func toggleTracking() {
         if tracking.state == .on {begin(.enable)} else {desktop.end()}
     }
@@ -80,6 +203,12 @@ import UniformTypeIdentifiers
         begin(resume ? .recalibrate : .calibrateOnly)
     }
     private func begin(_ intent:DesktopSession.FollowIntent) {
+        guard snapshot().camera == .authorized else {
+            tracking.state = .off
+            openPermissions()
+            refreshPermissions()
+            return
+        }
         tracking.state = intent == .calibrateOnly ? .off : .on
         calibrate.isEnabled = false
         tracking.isEnabled = intent != .calibrateOnly
@@ -89,11 +218,12 @@ import UniformTypeIdentifiers
             if !self.desktop.active {
                 self.tracking.state = .off
                 self.tracking.isEnabled = true
-                if !message.isEmpty && message != "桌面注视已结束" {
-                    let alert = NSAlert()
-                    alert.messageText = message
-                    alert.beginSheetModal(for:self.window)
-                }
+            }
+            self.render()
+            if !self.desktop.active && !message.isEmpty && message != "桌面注视已结束" {
+                let alert = NSAlert()
+                alert.messageText = message
+                alert.beginSheetModal(for:self.window)
             }
         }
     }
@@ -101,7 +231,7 @@ import UniformTypeIdentifiers
     @objc func displaySleep() {
         let hidden = desktop.active && !window.isVisible
         desktop.stop("",show:false)
-        if hidden {window.orderFront(nil)}
+        if hidden {window.orderFront(nil); updatePolling()}
     }
     func applicationShouldHandleReopen(_ app:NSApplication,hasVisibleWindows flag:Bool)->Bool {
         if desktop.active && !desktop.trackingReady {desktop.focusCalibration();return false}
@@ -109,7 +239,14 @@ import UniformTypeIdentifiers
         return true
     }
     func windowWillClose(_ notification:Notification) {NSApp.terminate(nil)}
-    func applicationWillTerminate(_ notification:Notification) {desktop.stop("",show:false)}
+    func applicationWillTerminate(_ notification:Notification) {
+        permissionTimer?.invalidate()
+#if TRACKING_TEST && WINDOWTEST
+        UserDefaults(suiteName: Self.testSuite)?.removePersistentDomain(forName: Self.testSuite)
+#endif
+        desktop.setMCPEnabled(false)
+        desktop.stop("",show:false)
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ app:NSApplication)->Bool {false}
 }
 #endif
